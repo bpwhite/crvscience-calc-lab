@@ -194,9 +194,10 @@ pub fn compute_bayes_binary(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct OlsRegressionSummary {
     pub n: usize,
+    pub df: usize,
     pub mean_x: f64,
     pub mean_y: f64,
     pub slope: f64,
@@ -204,6 +205,36 @@ pub struct OlsRegressionSummary {
     pub r_corr: f64,
     pub r_squared: f64,
     pub residual_std_err: f64,
+    pub slope_std_err: f64,
+    pub t_statistic: f64,
+    pub slope_ci95_low: f64,
+    pub slope_ci95_high: f64,
+    pub durbin_watson: f64,
+}
+
+/// Two-sided 95% Student-t critical value `t_{0.975, df}` (exact table for small `df <= 30`,
+/// Cornish-Fisher asymptotic expansion for `df > 30`).
+pub fn student_t_crit_95(df: usize) -> f64 {
+    const TABLE: [f64; 30] = [
+        12.706_204_7, 4.302_652_7, 3.182_446_3, 2.776_445_1, 2.570_581_8,
+        2.446_911_8, 2.364_624_3, 2.306_004_1, 2.262_157_2, 2.228_138_9,
+        2.200_985_2, 2.178_812_8, 2.160_368_7, 2.144_786_7, 2.131_449_5,
+        2.119_905_3, 2.109_815_6, 2.100_922_0, 2.093_024_1, 2.085_963_4,
+        2.079_613_8, 2.073_873_1, 2.068_657_6, 2.063_898_6, 2.059_538_6,
+        2.055_529_4, 2.051_830_5, 2.048_407_1, 2.045_229_6, 2.042_272_5,
+    ];
+    if df == 0 {
+        return f64::INFINITY;
+    }
+    if df <= TABLE.len() {
+        return TABLE[df - 1];
+    }
+    let v = df as f64;
+    let z = 1.959_963_984_540_054;
+    let z2 = z * z;
+    let z3 = z2 * z;
+    let z5 = z3 * z2;
+    z + (z3 + z) / (4.0 * v) + (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * v * v)
 }
 
 pub fn fit_ols_linear(points: &[[f64; 2]]) -> Option<OlsRegressionSummary> {
@@ -246,21 +277,42 @@ pub fn fit_ols_linear(points: &[[f64; 2]]) -> Option<OlsRegressionSummary> {
     };
     let r_squared = r_corr * r_corr;
 
-    let sse: f64 = finite
+    // Order residuals by predictor x for sequential Durbin-Watson autocorrelation diagnostic.
+    let mut ordered = finite;
+    ordered.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let residuals: Vec<f64> = ordered
         .iter()
-        .map(|p| {
-            let resid = p[1] - (intercept + slope * p[0]);
-            resid * resid
-        })
-        .sum();
+        .map(|p| p[1] - (intercept + slope * p[0]))
+        .collect();
+    let sse: f64 = residuals.iter().map(|r| r * r).sum();
     if !sse.is_finite() {
         return None;
     }
-    let dof = (n - 2) as f64;
+    let df_usize = n - 2;
+    let dof = df_usize as f64;
     let residual_std_err = (sse / dof).sqrt();
+    let slope_std_err = residual_std_err / sxx.sqrt();
+    let t_statistic = if slope_std_err > 1e-15 {
+        slope / slope_std_err
+    } else if slope.abs() > 1e-15 {
+        slope.signum() * 1e12
+    } else {
+        0.0
+    };
+    let t_crit = student_t_crit_95(df_usize);
+    let half_width = t_crit * slope_std_err;
+    let slope_ci95_low = slope - half_width;
+    let slope_ci95_high = slope + half_width;
+    let durbin_watson = if sse > 1e-24 {
+        let diff_sq: f64 = residuals.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+        (diff_sq / sse).clamp(0.0, 4.0)
+    } else {
+        2.0
+    };
 
     Some(OlsRegressionSummary {
         n,
+        df: df_usize,
         mean_x,
         mean_y,
         slope,
@@ -268,6 +320,11 @@ pub fn fit_ols_linear(points: &[[f64; 2]]) -> Option<OlsRegressionSummary> {
         r_corr,
         r_squared,
         residual_std_err,
+        slope_std_err,
+        t_statistic,
+        slope_ci95_low,
+        slope_ci95_high,
+        durbin_watson,
     })
 }
 
@@ -346,5 +403,27 @@ mod tests {
 
         // Collinear vertical x points -> None
         assert!(fit_ols_linear(&[[1.0, 1.0], [1.0, 2.0], [1.0, 3.0]]).is_none());
+    }
+
+    #[test]
+    fn ols_inference_computes_exact_slope_se_ci95_and_durbin_watson() {
+        // Points: (1, 2), (2, 3), (3, 5), (4, 4), (5, 6)
+        // mean_x = 3, mean_y = 4, Sxx = 10, Sxy = 9 => slope = 0.9, intercept = 1.3
+        // residuals = [-0.2, -0.1, +1.0, -0.9, +0.2] => SSE = 1.90, df = 3
+        // SE_resid = sqrt(1.90 / 3), SE_slope = sqrt(1.90 / 30)
+        let pts = [[1.0, 2.0], [2.0, 3.0], [3.0, 5.0], [4.0, 4.0], [5.0, 6.0]];
+        let fit = fit_ols_linear(&pts).expect("valid 5-point OLS fit");
+        assert_eq!(fit.df, 3);
+        assert!((fit.slope - 0.9).abs() < 1e-12);
+        assert!((fit.intercept - 1.3).abs() < 1e-12);
+        let expected_se_slope = (1.90_f64 / 30.0).sqrt();
+        assert!((fit.slope_std_err - expected_se_slope).abs() < 1e-12);
+        assert!((fit.t_statistic - (0.9 / expected_se_slope)).abs() < 1e-10);
+        let t95 = student_t_crit_95(3);
+        assert!((fit.slope_ci95_low - (0.9 - t95 * expected_se_slope)).abs() < 1e-12);
+        assert!((fit.slope_ci95_high - (0.9 + t95 * expected_se_slope)).abs() < 1e-12);
+        // sum (e_i - e_{i-1})^2 = (0.1)^2 + (1.1)^2 + (-1.9)^2 + (1.1)^2 = 6.04 => DW = 6.04 / 1.90
+        assert!((fit.durbin_watson - (6.04 / 1.90)).abs() < 1e-12);
+        assert!((student_t_crit_95(120) - 1.98).abs() < 0.01);
     }
 }

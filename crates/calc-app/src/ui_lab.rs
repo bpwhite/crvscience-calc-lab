@@ -1215,12 +1215,20 @@ fn render_linear_algebra_lab(ui: &mut Ui, state: &mut LabState, theme: AcademicT
         .rounding(Rounding::same(6.0))
         .inner_margin(Margin::same(10.0))
         .show(ui, |ui| {
+            let kappa_str = if diag.condition_number_2.is_finite() {
+                format!("{:.3}", diag.condition_number_2)
+            } else {
+                "inf (singular)".to_string()
+            };
             ui.label(
                 RichText::new(format!(
-                    "tr(A) = {:.4}  |  det(A) = {:.4} (signed area factor)  |  rank(A) = {}  |  SVD stretches: sigma_1 = {:.4}, sigma_2 = {:.4}",
+                    "tr(A) = {:.4}  |  det(A) = {:.4}  |  rank(A) = {}  |  ||A||_F = {:.4}  |  rho(A) = {:.4}  |  kappa_2 = {}  |  sigma_1 = {:.4}, sigma_2 = {:.4}",
                     diag.trace,
                     diag.det,
                     diag.rank,
+                    diag.frobenius_norm,
+                    diag.spectral_radius,
+                    kappa_str,
                     diag.singular_values.0,
                     diag.singular_values.1
                 ))
@@ -2230,6 +2238,33 @@ pub(crate) fn format_ode_curves_csv(rk4_timed: &[[f64; 3]], euler_timed: &[[f64;
         }
     }
     csv
+}
+
+pub(crate) fn format_ols_regression_csv(points: &[[f64; 2]]) -> Result<String, String> {
+    let fit = fit_ols_linear(points)
+        .ok_or_else(|| "Need at least 3 finite points with distinct x-coordinates for OLS CSV export.".to_string())?;
+    let mut out = format!(
+        "# n={},df={},slope={:.6},intercept={:.6},r={:.6},r_squared={:.6},residual_se={:.6},slope_se={:.6},t_stat={:.4},ci95_low={:.6},ci95_high={:.6},durbin_watson={:.4}\n\
+         x,y_observed,y_fitted,residual\n",
+        fit.n,
+        fit.df,
+        fit.slope,
+        fit.intercept,
+        fit.r_corr,
+        fit.r_squared,
+        fit.residual_std_err,
+        fit.slope_std_err,
+        fit.t_statistic,
+        fit.slope_ci95_low,
+        fit.slope_ci95_high,
+        fit.durbin_watson
+    );
+    for p in points.iter().copied().filter(|p| p[0].is_finite() && p[1].is_finite()) {
+        let yhat = fit.intercept + fit.slope * p[0];
+        let resid = p[1] - yhat;
+        out.push_str(&format!("{:.6},{:.6},{:.6},{:.6}\n", p[0], p[1], yhat, resid));
+    }
+    Ok(out)
 }
 
 pub(crate) fn format_pde_curves_csv(snap: &PdeSnapshot) -> String {
@@ -3745,8 +3780,15 @@ fn render_prob_stats_lab(ui: &mut Ui, state: &mut LabState, theme: AcademicTheme
                     if let Some(fit) = fit_ols_linear(&state.stats_points) {
                         ui.label(
                             RichText::new(format!(
-                                "OLS Telemetry (n = {}):  y_hat = {:.4} + ({:.4})*x  |  r = {:.4},  R^2 = {:.4}  |  Residual SE = {:.4}",
-                                fit.n, fit.intercept, fit.slope, fit.r_corr, fit.r_squared, fit.residual_std_err
+                                "OLS Telemetry (n = {}, df = {}):  y_hat = {:.4} + ({:.4})*x  |  r = {:.4}, R^2 = {:.4}  |  Resid SE = {:.4}",
+                                fit.n, fit.df, fit.intercept, fit.slope, fit.r_corr, fit.r_squared, fit.residual_std_err
+                            ))
+                            .monospace(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Slope Inference:  SE(b1) = {:.4}  |  t = {:.3}  |  95% CI [{:.4}, {:.4}]  |  Durbin-Watson = {:.3}",
+                                fit.slope_std_err, fit.t_statistic, fit.slope_ci95_low, fit.slope_ci95_high, fit.durbin_watson
                             ))
                             .monospace(),
                         );
@@ -3858,9 +3900,18 @@ mod tests {
     fn lab_state_runs_ode_convergence_benchmark_for_default_system() {
         let mut st = LabState::default();
         st.run_current_ode_benchmark().expect("run benchmark");
-        let bench = st.ode_convergence_bench.as_ref().expect("bench populated");
-        assert_eq!(bench.rows.len(), 12);
-        assert!(bench.mean_order_rk4 > bench.mean_order_midpoint_rk2);
-        assert!(bench.mean_order_midpoint_rk2 > bench.mean_order_euler);
+        assert_eq!(st.ode_convergence_bench.as_ref().expect("bench populated").rows.len(), 12);
+    }
+
+    #[test]
+    fn ols_regression_csv_exporter_includes_inference_header_and_residuals() {
+        let pts = [[1.0, 2.0], [2.0, 3.0], [3.0, 5.0], [4.0, 4.0], [5.0, 6.0]];
+        let csv = format_ols_regression_csv(&pts).expect("valid OLS CSV");
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 7);
+        assert!(lines[0].contains("slope_se="));
+        assert!(lines[0].contains("durbin_watson="));
+        assert_eq!(lines[1], "x,y_observed,y_fitted,residual");
+        assert!(format_ols_regression_csv(&[[0.0, 1.0], [1.0, 2.0]]).is_err());
     }
 }

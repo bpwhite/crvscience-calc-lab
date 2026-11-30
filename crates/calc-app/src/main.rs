@@ -302,9 +302,10 @@ fn cli_usage_text() -> String {
            -V, --version                      Print version information and exit\n\
                --self-test                    Run headless curriculum, symbolic, ODE/PDE, and SQLite verification\n\
                --ode-benchmark                Run Euler vs Midpoint/RK2 vs RK4 step-halving convergence benchmark\n\
+               --matrix-diag <a11,a12,a21,a22> Evaluate 2x2 SVD, kappa_2, rho(A) & phase portrait diagnostics\n\
                --preset <NAME>                ODE preset for --ode-benchmark (harmonic, damped, lotka, vanderpol)\n\
-               --format <table|json|csv>      Output format for --ode-benchmark (default: table)\n\
-               --out <PATH>                   Optional file path to write --ode-benchmark output\n\
+               --format <table|json|csv>      Output format for --ode-benchmark / --matrix-diag (default: table)\n\
+               --out <PATH>                   Optional file path to write benchmark or matrix output\n\
                --screenshot <PNG>             Render an offscreen 1600x1000 screenshot to <PNG> and exit\n\
                --screenshot-view <1|2|3>, --view <1|2|3>\n\
                                               Select screenshot view for --screenshot (1 = Practice, 2 = ODE Phase Lab, 3 = Notation Studio)",
@@ -522,6 +523,11 @@ enum CliAction {
         format: String,
         out: Option<String>,
     },
+    MatrixDiag {
+        matrix_csv: String,
+        format: String,
+        out: Option<String>,
+    },
     Screenshot { path: String, view: u8 },
     Gui,
 }
@@ -583,6 +589,73 @@ fn run_ode_benchmark_cli(
     Ok(text)
 }
 
+fn run_matrix_diag_cli(
+    matrix_csv: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let parts: Vec<&str> = matrix_csv
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "Expected 4 comma-separated entries `a11,a12,a21,a22` for --matrix-diag, got '{}'.",
+            matrix_csv
+        ));
+    }
+    let vals: Vec<f64> = parts
+        .iter()
+        .map(|p| {
+            p.parse::<f64>()
+                .map_err(|_| format!("Invalid matrix entry '{p}' in --matrix-diag."))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mat = Mat2::new(vals[0], vals[1], vals[2], vals[3]);
+    let diag = mat.diagnostics();
+    let text = match format.to_ascii_lowercase().as_str() {
+        "json" => serde_json::to_string_pretty(&diag)
+            .map_err(|e| format!("JSON serialize error: {e}"))?,
+        "table" => {
+            let kappa = if diag.condition_number_2.is_finite() {
+                format!("{:.6}", diag.condition_number_2)
+            } else {
+                "inf".to_string()
+            };
+            format!(
+                "2x2 Matrix Diagnostics: [[{:.4}, {:.4}], [{:.4}, {:.4}]]\n\
+                 tr(A) = {:.6} | det(A) = {:.6} | disc = {:.6} | rank = {}\n\
+                 ||A||_F = {:.6} | rho(A) = {:.6} | kappa_2 = {} | sigma = ({:.6}, {:.6})\n\
+                 Phase Portrait: {}\n",
+                mat.a11,
+                mat.a12,
+                mat.a21,
+                mat.a22,
+                diag.trace,
+                diag.det,
+                diag.discriminant,
+                diag.rank,
+                diag.frobenius_norm,
+                diag.spectral_radius,
+                kappa,
+                diag.singular_values.0,
+                diag.singular_values.1,
+                diag.phase_portrait_class
+            )
+        }
+        other => {
+            return Err(format!(
+                "Unsupported --matrix-diag format '{other}'; expected table or json."
+            ))
+        }
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if args.len() <= 1 {
         return Ok(CliAction::Gui);
@@ -592,6 +665,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut version = false;
     let mut self_test = false;
     let mut ode_benchmark = false;
+    let mut matrix_diag: Option<String> = None;
     let mut preset: Option<String> = None;
     let mut format: Option<String> = None;
     let mut out: Option<String> = None;
@@ -629,6 +703,16 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 ode_benchmark = true;
                 idx += 1;
+            }
+            "--matrix-diag" => {
+                if matrix_diag.is_some() {
+                    return Err("Duplicate option '--matrix-diag'.".to_string());
+                }
+                let Some(raw) = args.get(idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    return Err("Missing 4 comma-separated values after '--matrix-diag'.".to_string());
+                };
+                matrix_diag = Some(raw.to_string());
+                idx += 2;
             }
             "--preset" => {
                 let Some(raw) = args.get(idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
@@ -699,21 +783,32 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if help {
-        if version || self_test || ode_benchmark || screenshot_path.is_some() || view.is_some() {
+        if version
+            || self_test
+            || ode_benchmark
+            || matrix_diag.is_some()
+            || screenshot_path.is_some()
+            || view.is_some()
+        {
             return Err("Option '--help' cannot be combined with other options.".to_string());
         }
         return Ok(CliAction::Help);
     }
 
     if version {
-        if self_test || ode_benchmark || screenshot_path.is_some() || view.is_some() {
+        if self_test
+            || ode_benchmark
+            || matrix_diag.is_some()
+            || screenshot_path.is_some()
+            || view.is_some()
+        {
             return Err("Option '--version' cannot be combined with other options.".to_string());
         }
         return Ok(CliAction::Version);
     }
 
     if self_test {
-        if ode_benchmark || screenshot_path.is_some() || view.is_some() {
+        if ode_benchmark || matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
             return Err(
                 "Option '--self-test' cannot be combined with screenshot or benchmark options.".to_string(),
             );
@@ -722,8 +817,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if ode_benchmark {
-        if screenshot_path.is_some() || view.is_some() {
-            return Err("Option '--ode-benchmark' cannot be combined with screenshot options.".to_string());
+        if matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--ode-benchmark' cannot be combined with screenshot or matrix-diag options.".to_string(),
+            );
         }
         return Ok(CliAction::OdeBenchmark {
             preset: preset.unwrap_or_else(|| "harmonic".to_string()),
@@ -732,8 +829,21 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         });
     }
 
+    if let Some(matrix_csv) = matrix_diag {
+        if preset.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--matrix-diag' cannot be combined with preset or screenshot options.".to_string(),
+            );
+        }
+        return Ok(CliAction::MatrixDiag {
+            matrix_csv,
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
     if preset.is_some() || format.is_some() || out.is_some() {
-        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark'.".to_string());
+        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark' or '--matrix-diag'.".to_string());
     }
 
     match (screenshot_path, view) {
@@ -799,6 +909,26 @@ fn main() -> eframe::Result<()> {
                 }
                 Err(err) => {
                     eprintln!("[CalcLab ODE Benchmark Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::MatrixDiag {
+            matrix_csv,
+            format,
+            out,
+        } => {
+            match run_matrix_diag_cli(&matrix_csv, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote 2x2 matrix diagnostics ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab Matrix Diagnostics Error] {err}");
                     std::process::exit(1);
                 }
             }
@@ -998,5 +1128,15 @@ mod tests {
         let csv = run_ode_benchmark_cli("damped", "csv", None).expect("csv benchmark");
         assert_eq!(csv.lines().count(), 13);
         assert!(run_ode_benchmark_cli("unknown", "table", None).is_err());
+    }
+
+    #[test]
+    fn cli_matrix_diag_computes_condition_number_and_spectral_radius() {
+        let json = run_matrix_diag_cli("2,1,1,2", "json", None).expect("json matrix diag");
+        assert!(json.contains("\"condition_number_2\": 3.0"));
+        assert!(json.contains("\"spectral_radius\": 3.0"));
+        let tbl = run_matrix_diag_cli("0.8,0.4,0.4,0.2", "table", None).expect("table matrix diag");
+        assert!(tbl.contains("kappa_2 = inf"));
+        assert!(run_matrix_diag_cli("1,2,3", "table", None).is_err());
     }
 }

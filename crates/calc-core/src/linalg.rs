@@ -42,12 +42,15 @@ pub enum EigenSpectrum2D {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Mat2Diagnostics {
     pub trace: f64,
     pub det: f64,
     pub discriminant: f64,
     pub rank: usize,
+    pub frobenius_norm: f64,
+    pub condition_number_2: f64,
+    pub spectral_radius: f64,
     pub singular_values: (f64, f64),
     pub inverse: Option<Mat2>,
     pub spectrum: EigenSpectrum2D,
@@ -240,12 +243,32 @@ impl Mat2 {
             "Unstable Star / Improper Node (repeated lambda > 0)"
         };
 
+        let sv = self.singular_values();
+        let condition_number_2 = if sv.0 > 0.0 && sv.1 > 1e-12 * sv.0 {
+            sv.0 / sv.1
+        } else {
+            f64::INFINITY
+        };
+        let spectral_radius = match &spectrum {
+            EigenSpectrum2D::RealDistinct {
+                lambda1, lambda2, ..
+            } => lambda1.abs().max(lambda2.abs()),
+            EigenSpectrum2D::RealRepeated { lambda, .. } => lambda.abs(),
+            EigenSpectrum2D::ComplexConjugate {
+                real_part,
+                imag_part,
+            } => real_part.hypot(*imag_part),
+        };
+
         Mat2Diagnostics {
             trace: tr,
             det,
             discriminant: disc,
             rank: self.rank(),
-            singular_values: self.singular_values(),
+            frobenius_norm: frob,
+            condition_number_2,
+            spectral_radius,
+            singular_values: sv,
             inverse: self.inverse(),
             spectrum,
             phase_portrait_class,
@@ -347,5 +370,16 @@ mod tests {
         assert!(r2 < 1e-12);
         assert_eq!(rank1.rank(), 1);
         assert!(rank1.inverse().is_none());
+        let d_rank1 = rank1.diagnostics();
+        assert!(d_rank1.condition_number_2.is_infinite());
+        assert!((d_rank1.frobenius_norm - 1.0).abs() < 1e-12);
+        assert!((d_rank1.spectral_radius - 1.0).abs() < 1e-12);
+
+        // Pure rotation preserves kappa_2 = 1.0 and spectral_radius = 1.0
+        let rot = Mat2::new(theta.cos(), -theta.sin(), theta.sin(), theta.cos());
+        let d_rot = rot.diagnostics();
+        assert!((d_rot.condition_number_2 - 1.0).abs() < 1e-12);
+        assert!((d_rot.spectral_radius - 1.0).abs() < 1e-12);
+        assert!((d_rot.frobenius_norm - std::f64::consts::SQRT_2).abs() < 1e-12);
     }
 }

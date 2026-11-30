@@ -16,7 +16,10 @@
 use crate::math_render;
 use crate::theme::AcademicTheme;
 use crate::ui_analytics::{render_analytics, AnalyticsAction, AnalyticsViewState};
-use crate::ui_lab::{format_ode_curves_csv, format_pde_curves_csv, render_lab, LabMode, LabState, OdePdeSubmode};
+use crate::ui_lab::{
+    format_ode_curves_csv, format_ols_regression_csv, format_pde_curves_csv, render_lab, LabMode,
+    LabState, OdePdeSubmode,
+};
 use crate::ui_lesson::render_lesson;
 use crate::ui_menu::{render_main_menu, MainMenuState, MainMenuSubView};
 use crate::ui_notation::{render_notation_studio, NotationStudioState};
@@ -74,6 +77,7 @@ pub enum PaletteAction {
     ExportProgressJson,
     ExportOdeCurvesCsv,
     ExportPdeCurvesCsv,
+    ExportOlsRegressionCsv,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +202,12 @@ pub fn build_palette_entries(catalog: &CurriculumCatalog) -> Vec<PaletteEntry> {
         "Export: 1D Spectral PDE Curves (.csv)".to_string(),
         "Save spatial u(x, 0) and evolved u(x, t) curves to CSV".to_string(),
         PaletteAction::ExportPdeCurvesCsv,
+    );
+    push(
+        "Export",
+        "Export: OLS Regression Fit & Residuals (.csv)".to_string(),
+        "Save OLS slope SE, t-stat, 95% CI, Durbin-Watson, and residuals to CSV".to_string(),
+        PaletteAction::ExportOlsRegressionCsv,
     );
     push(
         "Export",
@@ -596,6 +606,28 @@ impl CalcLabApp {
                         Err(e) => (true, format!("CSV write error: {e}")),
                     };
                     self.lab.export_status_msg = Some(res);
+                }
+            }
+            PaletteAction::ExportOlsRegressionCsv => {
+                self.active_tab = AppTab::Lab;
+                self.lab.mode = LabMode::ProbabilityStatsLab;
+                match format_ols_regression_csv(&self.lab.stats_points) {
+                    Ok(csv) => {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name("calclab_ols_regression.csv")
+                            .add_filter("CSV Data", &["csv"])
+                            .save_file()
+                        {
+                            let res = match fs::write(&p, csv) {
+                                Ok(()) => (false, format!("Exported OLS CSV to {}", p.display())),
+                                Err(e) => (true, format!("CSV write error: {e}")),
+                            };
+                            self.lab.export_status_msg = Some(res);
+                        }
+                    }
+                    Err(e) => {
+                        self.lab.export_status_msg = Some((true, e));
+                    }
                 }
             }
         }

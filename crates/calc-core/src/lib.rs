@@ -62,7 +62,7 @@ pub use ode_pde::{
 pub use prob_stats::{
     binomial_pmf, compute_bayes_binary, erf_approx, exponential_cdf, exponential_pdf,
     fit_ols_linear, ln_factorial, ln_gamma, normal_cdf, normal_pdf, poisson_pmf,
-    BayesDiagnosticSummary, DistributionKind, OlsRegressionSummary,
+    student_t_crit_95, BayesDiagnosticSummary, DistributionKind, OlsRegressionSummary,
 };
 pub use runs::{
     format_run_scope, score_attempt, LearningRunRecord, RunMode, ScoreDelta,
