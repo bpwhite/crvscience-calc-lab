@@ -29,11 +29,11 @@ mod ui_roadmap;
 
 use app::{AppTab, CalcLabApp, NavCommand};
 use calc_core::{
-    benchmark_ode_integrator_convergence, build_curriculum, build_notation_lexicon,
-    check_scalar_equivalence, compute_bayes_binary, evaluate_1d_pde, fit_ols_linear,
-    generate_notation_flash_question, normal_cdf, score_attempt, solve_planar_system_rk4, Expr,
-    LearningRunRecord, Mat2, PdeInitialProfile, PdeKind, ProblemGenerator, ProfileStore, RunMode,
-    ScienceDomain,
+    benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, build_curriculum,
+    build_notation_lexicon, check_scalar_equivalence, compute_bayes_binary, evaluate_1d_pde,
+    fit_ols_linear, generate_notation_flash_question, normal_cdf, score_attempt,
+    solve_planar_system_rk4, Expr, LearningRunRecord, Mat2, PdeInitialProfile, PdeKind,
+    ProblemGenerator, ProfileStore, RunMode, ScienceDomain,
 };
 use chrono::Utc;
 
@@ -302,9 +302,10 @@ fn cli_usage_text() -> String {
            -V, --version                      Print version information and exit\n\
                --self-test                    Run headless curriculum, symbolic, ODE/PDE, and SQLite verification\n\
                --ode-benchmark                Run Euler vs Midpoint/RK2 vs RK4 step-halving convergence benchmark\n\
+               --pde-benchmark                Run 1D Spectral Fourier PDE modal convergence benchmark (M=4..40)\n\
                --matrix-diag <a11,a12,a21,a22> Evaluate 2x2 SVD, kappa_2, rho(A) & phase portrait diagnostics\n\
-               --preset <NAME>                ODE preset for --ode-benchmark (harmonic, damped, lotka, vanderpol)\n\
-               --format <table|json|csv>      Output format for --ode-benchmark / --matrix-diag (default: table)\n\
+               --preset <NAME>                Preset for --ode-benchmark (harmonic, damped, lotka, vanderpol) or --pde-benchmark (heat, wave, advection)\n\
+               --format <table|json|csv>      Output format for --ode-benchmark / --pde-benchmark / --matrix-diag (default: table)\n\
                --out <PATH>                   Optional file path to write benchmark or matrix output\n\
                --screenshot <PNG>             Render an offscreen 1600x1000 screenshot to <PNG> and exit\n\
                --screenshot-view <1|2|3>, --view <1|2|3>\n\
@@ -523,6 +524,11 @@ enum CliAction {
         format: String,
         out: Option<String>,
     },
+    PdeBenchmark {
+        preset: String,
+        format: String,
+        out: Option<String>,
+    },
     MatrixDiag {
         matrix_csv: String,
         format: String,
@@ -577,6 +583,56 @@ fn run_ode_benchmark_cli(
                 buf.push_str(&format!(
                     "{:<16} {:>6} {:>10.5} {:>6} {:>14.6e} {:>10}\n",
                     r.method, r.theoretical_order, r.dt, r.steps, r.abs_error, ord_s
+                ));
+            }
+            buf
+        }
+        other => return Err(format!("Unsupported format '{other}'; expected table, json, or csv.")),
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
+fn run_pde_benchmark_cli(
+    preset: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let (kind, profile, alpha, speed, time_t) = match preset.to_ascii_lowercase().as_str() {
+        "heat" => (PdeKind::HeatDiffusion, PdeInitialProfile::PluckedTriangle, 0.25, 0.0, 0.4),
+        "wave" => (PdeKind::WaveEquation, PdeInitialProfile::PluckedTriangle, 0.0, 1.2, 0.8),
+        "advection" => (PdeKind::AdvectionDiffusion, PdeInitialProfile::LocalizedGaussian, 0.04, 1.0, 0.9),
+        other => return Err(format!("Unknown PDE preset '{other}'; expected heat, wave, or advection.")),
+    };
+    let bench = benchmark_1d_pde_modes(kind, profile, alpha, speed, time_t);
+    let text = match format.to_ascii_lowercase().as_str() {
+        "json" => bench
+            .to_json_pretty()
+            .map_err(|e| format!("JSON serialize error: {e}"))?,
+        "csv" => bench.to_csv(),
+        "table" => {
+            let mut buf = format!(
+                "1D Spectral Fourier PDE Modal Convergence Benchmark — {} ({}, t={:.2})\n\
+                 {:>6} {:>16} {:>14} {:>16} {:>12}\n",
+                bench.pde_kind,
+                bench.profile_label,
+                bench.time_t,
+                "Modes",
+                "L2TruncErr",
+                "L2EnergyRatio",
+                "BoundaryMaxErr",
+                "DecayRate"
+            );
+            for r in &bench.rows {
+                let rate_s = r
+                    .empirical_decay_rate
+                    .map(|v| format!("{v:.4}"))
+                    .unwrap_or_else(|| "-".to_string());
+                buf.push_str(&format!(
+                    "{:>6} {:>16.6e} {:>14.8} {:>16.6e} {:>12}\n",
+                    r.modes, r.l2_truncation_error, r.l2_energy_ratio, r.boundary_max_abs_err, rate_s
                 ));
             }
             buf
@@ -665,6 +721,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut version = false;
     let mut self_test = false;
     let mut ode_benchmark = false;
+    let mut pde_benchmark = false;
     let mut matrix_diag: Option<String> = None;
     let mut preset: Option<String> = None;
     let mut format: Option<String> = None;
@@ -702,6 +759,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     return Err("Duplicate option '--ode-benchmark'.".to_string());
                 }
                 ode_benchmark = true;
+                idx += 1;
+            }
+            "--pde-benchmark" => {
+                if pde_benchmark {
+                    return Err("Duplicate option '--pde-benchmark'.".to_string());
+                }
+                pde_benchmark = true;
                 idx += 1;
             }
             "--matrix-diag" => {
@@ -786,6 +850,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         if version
             || self_test
             || ode_benchmark
+            || pde_benchmark
             || matrix_diag.is_some()
             || screenshot_path.is_some()
             || view.is_some()
@@ -798,6 +863,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if version {
         if self_test
             || ode_benchmark
+            || pde_benchmark
             || matrix_diag.is_some()
             || screenshot_path.is_some()
             || view.is_some()
@@ -808,7 +874,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if self_test {
-        if ode_benchmark || matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
+        if ode_benchmark || pde_benchmark || matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
             return Err(
                 "Option '--self-test' cannot be combined with screenshot or benchmark options.".to_string(),
             );
@@ -817,13 +883,26 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if ode_benchmark {
-        if matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
+        if pde_benchmark || matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
             return Err(
-                "Option '--ode-benchmark' cannot be combined with screenshot or matrix-diag options.".to_string(),
+                "Option '--ode-benchmark' cannot be combined with screenshot or other benchmark options.".to_string(),
             );
         }
         return Ok(CliAction::OdeBenchmark {
             preset: preset.unwrap_or_else(|| "harmonic".to_string()),
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
+    if pde_benchmark {
+        if matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--pde-benchmark' cannot be combined with screenshot or matrix-diag options.".to_string(),
+            );
+        }
+        return Ok(CliAction::PdeBenchmark {
+            preset: preset.unwrap_or_else(|| "wave".to_string()),
             format: format.unwrap_or_else(|| "table".to_string()),
             out,
         });
@@ -843,7 +922,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if preset.is_some() || format.is_some() || out.is_some() {
-        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark' or '--matrix-diag'.".to_string());
+        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark', '--pde-benchmark', or '--matrix-diag'.".to_string());
     }
 
     match (screenshot_path, view) {
@@ -909,6 +988,26 @@ fn main() -> eframe::Result<()> {
                 }
                 Err(err) => {
                     eprintln!("[CalcLab ODE Benchmark Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::PdeBenchmark {
+            preset,
+            format,
+            out,
+        } => {
+            match run_pde_benchmark_cli(&preset, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote PDE modal convergence benchmark ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab PDE Benchmark Error] {err}");
                     std::process::exit(1);
                 }
             }
@@ -1119,6 +1218,7 @@ mod tests {
         assert!(usage.contains("--screenshot-view <1|2|3>"));
         assert!(usage.contains("--view <1|2|3>"));
         assert!(usage.contains("--ode-benchmark"));
+        assert!(usage.contains("--pde-benchmark"));
     }
 
     #[test]
@@ -1128,6 +1228,15 @@ mod tests {
         let csv = run_ode_benchmark_cli("damped", "csv", None).expect("csv benchmark");
         assert_eq!(csv.lines().count(), 13);
         assert!(run_ode_benchmark_cli("unknown", "table", None).is_err());
+    }
+
+    #[test]
+    fn cli_pde_benchmark_runs_json_and_csv() {
+        let json = run_pde_benchmark_cli("wave", "json", None).expect("json pde benchmark");
+        assert!(json.contains("\"calclab_pde_modal_benchmark_v1\""));
+        let csv = run_pde_benchmark_cli("heat", "csv", None).expect("csv pde benchmark");
+        assert_eq!(csv.lines().count(), 8);
+        assert!(run_pde_benchmark_cli("unknown", "table", None).is_err());
     }
 
     #[test]

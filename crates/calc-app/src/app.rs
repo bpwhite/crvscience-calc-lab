@@ -77,6 +77,8 @@ pub enum PaletteAction {
     ExportProgressJson,
     ExportOdeCurvesCsv,
     ExportPdeCurvesCsv,
+    ExportPdeBenchmarkJson,
+    ExportPdeBenchmarkCsv,
     ExportOlsRegressionCsv,
 }
 
@@ -202,6 +204,18 @@ pub fn build_palette_entries(catalog: &CurriculumCatalog) -> Vec<PaletteEntry> {
         "Export: 1D Spectral PDE Curves (.csv)".to_string(),
         "Save spatial u(x, 0) and evolved u(x, t) curves to CSV".to_string(),
         PaletteAction::ExportPdeCurvesCsv,
+    );
+    push(
+        "Export",
+        "Export: 1D PDE Modal Convergence Benchmark (.json)".to_string(),
+        "Sweep Fourier modes M=4..40 for L2 truncation error and energy conservation".to_string(),
+        PaletteAction::ExportPdeBenchmarkJson,
+    );
+    push(
+        "Export",
+        "Export: 1D PDE Modal Convergence Benchmark (.csv)".to_string(),
+        "Save M=4..40 spectral PDE modal convergence table to CSV".to_string(),
+        PaletteAction::ExportPdeBenchmarkCsv,
     );
     push(
         "Export",
@@ -607,6 +621,18 @@ impl CalcLabApp {
                     };
                     self.lab.export_status_msg = Some(res);
                 }
+            }
+            PaletteAction::ExportPdeBenchmarkJson => {
+                self.lab.mode = LabMode::OdePdeLab;
+                self.lab.ode_submode = OdePdeSubmode::PdeEvolution1D;
+                self.active_tab = AppTab::Lab;
+                self.lab.export_pde_benchmark_dialog(false);
+            }
+            PaletteAction::ExportPdeBenchmarkCsv => {
+                self.lab.mode = LabMode::OdePdeLab;
+                self.lab.ode_submode = OdePdeSubmode::PdeEvolution1D;
+                self.active_tab = AppTab::Lab;
+                self.lab.export_pde_benchmark_dialog(true);
             }
             PaletteAction::ExportOlsRegressionCsv => {
                 self.active_tab = AppTab::Lab;
@@ -1468,6 +1494,10 @@ mod tests {
         assert!(hits
             .iter()
             .any(|e| matches!(e.action, PaletteAction::ApplyOdePreset("lotka"))));
+        let pde_hits = search_palette_entries(&app.cmd_entries, "pde modal", 5);
+        assert!(pde_hits
+            .iter()
+            .any(|e| matches!(e.action, PaletteAction::ExportPdeBenchmarkJson)));
         app.execute_palette_action(PaletteAction::ApplyOdePreset("lotka"));
         assert_eq!(app.active_tab, AppTab::Lab);
         assert_eq!(app.lab.mode, LabMode::OdePdeLab);

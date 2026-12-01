@@ -53,16 +53,18 @@ pub use notation::{
     NotationFlashQuestion,
 };
 pub use ode_pde::{
-    benchmark_ode_integrator_convergence, evaluate_1d_pde, evaluate_1d_pde_custom,
-    extract_zero_level_segments, find_planar_equilibria, solve_planar_system_euler_timed,
-    solve_planar_system_midpoint_timed, solve_planar_system_rk4, solve_planar_system_rk4_timed,
-    solve_scalar_ode_rk4, EquilibriumPoint, OdeConvergenceBenchmark, OdeConvergenceStepRow,
-    OdeMethodKind, PdeInitialProfile, PdeKind, PdeSnapshot,
+    benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, evaluate_1d_pde,
+    evaluate_1d_pde_custom, extract_zero_level_segments, find_planar_equilibria,
+    solve_planar_system_euler_timed, solve_planar_system_midpoint_timed, solve_planar_system_rk4,
+    solve_planar_system_rk4_timed, solve_scalar_ode_rk4, EquilibriumPoint,
+    OdeConvergenceBenchmark, OdeConvergenceStepRow, OdeMethodKind, PdeBenchmarkReport,
+    PdeInitialProfile, PdeKind, PdeModeConvergenceRow, PdeSnapshot,
 };
 pub use prob_stats::{
     binomial_pmf, compute_bayes_binary, erf_approx, exponential_cdf, exponential_pdf,
-    fit_ols_linear, ln_factorial, ln_gamma, normal_cdf, normal_pdf, poisson_pmf,
-    student_t_crit_95, BayesDiagnosticSummary, DistributionKind, OlsRegressionSummary,
+    fit_ols_linear, ln_factorial, ln_gamma, normal_cdf, normal_pdf, normal_quantile, poisson_pmf,
+    regularized_incomplete_beta, student_t_crit_95, student_t_two_tailed_p,
+    BayesDiagnosticSummary, DistributionKind, OlsRegressionSummary,
 };
 pub use runs::{
     format_run_scope, score_attempt, LearningRunRecord, RunMode, ScoreDelta,

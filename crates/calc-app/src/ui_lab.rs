@@ -16,13 +16,14 @@
 use crate::math_render;
 use crate::theme::AcademicTheme;
 use calc_core::{
-    benchmark_ode_integrator_convergence, binomial_pmf, compute_bayes_binary, evaluate_1d_pde,
-    evaluate_1d_pde_custom, evaluate_field_2d, exponential_cdf, exponential_pdf,
-    extract_zero_level_segments, find_planar_equilibria, fit_ols_linear, normal_cdf, normal_pdf,
-    poisson_pmf, riemann_sum, solve_planar_system_euler_timed, solve_planar_system_midpoint_timed,
-    solve_planar_system_rk4, solve_planar_system_rk4_timed, taylor_polynomial_at,
-    DistributionKind, EigenSpectrum2D, EquilibriumPoint, Expr, LabPreset, Mat2,
-    OdeConvergenceBenchmark, PdeInitialProfile, PdeKind, PdeSnapshot, RiemannMethod,
+    benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, binomial_pmf,
+    compute_bayes_binary, evaluate_1d_pde, evaluate_1d_pde_custom, evaluate_field_2d,
+    exponential_cdf, exponential_pdf, extract_zero_level_segments, find_planar_equilibria,
+    fit_ols_linear, normal_cdf, normal_pdf, poisson_pmf, riemann_sum,
+    solve_planar_system_euler_timed, solve_planar_system_midpoint_timed, solve_planar_system_rk4,
+    solve_planar_system_rk4_timed, taylor_polynomial_at, DistributionKind, EigenSpectrum2D,
+    EquilibriumPoint, Expr, LabPreset, Mat2, OdeConvergenceBenchmark, PdeInitialProfile, PdeKind,
+    PdeSnapshot, RiemannMethod,
 };
 use egui::{
     Color32, ComboBox, Context, Frame, Margin, RichText, Rounding, Slider, Stroke, TextEdit,
@@ -2244,7 +2245,7 @@ pub(crate) fn format_ols_regression_csv(points: &[[f64; 2]]) -> Result<String, S
     let fit = fit_ols_linear(points)
         .ok_or_else(|| "Need at least 3 finite points with distinct x-coordinates for OLS CSV export.".to_string())?;
     let mut out = format!(
-        "# n={},df={},slope={:.6},intercept={:.6},r={:.6},r_squared={:.6},residual_se={:.6},slope_se={:.6},t_stat={:.4},ci95_low={:.6},ci95_high={:.6},durbin_watson={:.4}\n\
+        "# n={},df={},slope={:.6},intercept={:.6},r={:.6},r_squared={:.6},residual_se={:.6},slope_se={:.6},t_stat={:.4},f_stat={:.4},p_value={:.6e},ci95_low={:.6},ci95_high={:.6},durbin_watson={:.4}\n\
          x,y_observed,y_fitted,residual\n",
         fit.n,
         fit.df,
@@ -2255,6 +2256,8 @@ pub(crate) fn format_ols_regression_csv(points: &[[f64; 2]]) -> Result<String, S
         fit.residual_std_err,
         fit.slope_std_err,
         fit.t_statistic,
+        fit.f_statistic,
+        fit.slope_p_value,
         fit.slope_ci95_low,
         fit.slope_ci95_high,
         fit.durbin_watson
@@ -2347,6 +2350,35 @@ impl LabState {
             match bench.to_json_pretty() {
                 Ok(json) => save_text_via_dialog(
                     "calclab_ode_convergence.json",
+                    "JSON Benchmark",
+                    "json",
+                    &json,
+                ),
+                Err(e) => (true, format!("JSON serialize error: {e}")),
+            }
+        };
+        self.export_status_msg = Some(res);
+    }
+
+    pub fn export_pde_benchmark_dialog(&mut self, is_csv: bool) {
+        let bench = benchmark_1d_pde_modes(
+            self.pde_kind,
+            self.pde_profile,
+            self.pde_alpha,
+            self.pde_speed,
+            self.pde_time,
+        );
+        let res = if is_csv {
+            save_text_via_dialog(
+                "calclab_pde_modal_benchmark.csv",
+                "CSV Table",
+                "csv",
+                &bench.to_csv(),
+            )
+        } else {
+            match bench.to_json_pretty() {
+                Ok(json) => save_text_via_dialog(
+                    "calclab_pde_modal_benchmark.json",
                     "JSON Benchmark",
                     "json",
                     &json,
@@ -3198,6 +3230,20 @@ fn render_pde_sublab(ctx: &Context, ui: &mut Ui, state: &mut LabState, theme: Ac
             let csv = format_pde_curves_csv(&snap);
             state.export_status_msg = Some(save_csv_via_dialog("calclab_pde_curves.csv", &csv));
         }
+        if ui
+            .button("Export PDE Modal Bench JSON...")
+            .on_hover_text("Sweep M=4..40 Fourier modes and export L2 truncation error & energy convergence to JSON")
+            .clicked()
+        {
+            state.export_pde_benchmark_dialog(false);
+        }
+        if ui
+            .button("Export PDE Modal Bench CSV...")
+            .on_hover_text("Sweep M=4..40 Fourier modes and export L2 truncation error & energy convergence to CSV")
+            .clicked()
+        {
+            state.export_pde_benchmark_dialog(true);
+        }
         if let Some((is_err, msg)) = &state.export_status_msg {
             let col = if *is_err {
                 theme.err_color()
@@ -3787,8 +3833,8 @@ fn render_prob_stats_lab(ui: &mut Ui, state: &mut LabState, theme: AcademicTheme
                         );
                         ui.label(
                             RichText::new(format!(
-                                "Slope Inference:  SE(b1) = {:.4}  |  t = {:.3}  |  95% CI [{:.4}, {:.4}]  |  Durbin-Watson = {:.3}",
-                                fit.slope_std_err, fit.t_statistic, fit.slope_ci95_low, fit.slope_ci95_high, fit.durbin_watson
+                                "Slope Inference:  SE(b1) = {:.4}  |  t = {:.3} (F = {:.3}, p = {:.3e})  |  95% CI [{:.4}, {:.4}]  |  DW = {:.3}",
+                                fit.slope_std_err, fit.t_statistic, fit.f_statistic, fit.slope_p_value, fit.slope_ci95_low, fit.slope_ci95_high, fit.durbin_watson
                             ))
                             .monospace(),
                         );
@@ -3910,6 +3956,8 @@ mod tests {
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(lines.len(), 7);
         assert!(lines[0].contains("slope_se="));
+        assert!(lines[0].contains("p_value="));
+        assert!(lines[0].contains("f_stat="));
         assert!(lines[0].contains("durbin_watson="));
         assert_eq!(lines[1], "x,y_observed,y_fitted,residual");
         assert!(format_ols_regression_csv(&[[0.0, 1.0], [1.0, 2.0]]).is_err());

@@ -1016,6 +1016,101 @@ pub fn evaluate_1d_pde_custom(
     )
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdeModeConvergenceRow {
+    pub modes: usize,
+    pub l2_truncation_error: f64,
+    pub l2_energy_ratio: f64,
+    pub boundary_max_abs_err: f64,
+    pub empirical_decay_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdeBenchmarkReport {
+    pub schema_version: String,
+    pub pde_kind: String,
+    pub profile_label: String,
+    pub alpha: f64,
+    pub speed: f64,
+    pub time_t: f64,
+    pub rows: Vec<PdeModeConvergenceRow>,
+}
+
+impl PdeBenchmarkReport {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from(
+            "modes,l2_truncation_error,l2_energy_ratio,boundary_max_abs_err,empirical_decay_rate\n",
+        );
+        for r in &self.rows {
+            let rate = r
+                .empirical_decay_rate
+                .map(|v| format!("{v:.4}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{},{:.8e},{:.8},{:.8e},{}",
+                r.modes, r.l2_truncation_error, r.l2_energy_ratio, r.boundary_max_abs_err, rate
+            );
+        }
+        out
+    }
+}
+
+/// Benchmarks 1D Spectral Fourier-Galerkin truncation error, energy conservation/decay,
+/// and boundary accuracy across increasing modal counts `M in [4, 8, 12, 16, 24, 32, 40]`.
+pub fn benchmark_1d_pde_modes(
+    kind: PdeKind,
+    profile: PdeInitialProfile,
+    alpha: f64,
+    speed: f64,
+    time_t: f64,
+) -> PdeBenchmarkReport {
+    const MODE_SWEEP: [usize; 7] = [4, 8, 12, 16, 24, 32, 40];
+    let mut rows = Vec::with_capacity(MODE_SWEEP.len());
+    let mut prev: Option<(usize, f64)> = None;
+
+    for &m in &MODE_SWEEP {
+        let snap = evaluate_1d_pde(kind, profile, alpha, speed, time_t, m, 240);
+        let boundary_max_abs_err = match (snap.evolved_curve.first(), snap.evolved_curve.last()) {
+            (Some(first), Some(last)) => match kind {
+                PdeKind::HeatDiffusion | PdeKind::WaveEquation => first[1].abs().max(last[1].abs()),
+                PdeKind::AdvectionDiffusion => (first[1] - last[1]).abs(),
+            },
+            _ => 0.0,
+        };
+        let empirical_decay_rate = prev.and_then(|(pm, pe)| {
+            if snap.l2_truncation_error > 1e-15 && pe > 1e-15 && m > pm {
+                Some((pe / snap.l2_truncation_error).ln() / ((m as f64) / (pm as f64)).ln())
+            } else {
+                None
+            }
+        });
+        prev = Some((m, snap.l2_truncation_error));
+        rows.push(PdeModeConvergenceRow {
+            modes: m,
+            l2_truncation_error: snap.l2_truncation_error,
+            l2_energy_ratio: snap.l2_energy_ratio,
+            boundary_max_abs_err,
+            empirical_decay_rate,
+        });
+    }
+
+    PdeBenchmarkReport {
+        schema_version: "calclab_pde_modal_benchmark_v1".to_string(),
+        pde_kind: kind.label().to_string(),
+        profile_label: profile.label().to_string(),
+        alpha,
+        speed,
+        time_t,
+        rows,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,5 +1316,29 @@ mod tests {
         assert_eq!(csv.lines().count(), 13);
         assert!(csv.contains("Midpoint (RK2)"));
         assert!(csv.contains("empirical_order"));
+    }
+
+    #[test]
+    fn pde_modal_benchmark_decreases_truncation_error_and_preserves_wave_energy() {
+        let wave = benchmark_1d_pde_modes(
+            PdeKind::WaveEquation,
+            PdeInitialProfile::PluckedTriangle,
+            0.0,
+            1.2,
+            0.8,
+        );
+        assert_eq!(wave.schema_version, "calclab_pde_modal_benchmark_v1");
+        assert_eq!(wave.rows.len(), 7);
+        assert!(
+            wave.rows.last().expect("last row").l2_truncation_error
+                < wave.rows.first().expect("first row").l2_truncation_error
+        );
+        for row in &wave.rows {
+            assert!((row.l2_energy_ratio - 1.0).abs() < 1e-6);
+            assert!(row.boundary_max_abs_err < 1e-12);
+        }
+        let csv = wave.to_csv();
+        assert_eq!(csv.lines().count(), 8);
+        assert!(csv.starts_with("modes,l2_truncation_error,l2_energy_ratio"));
     }
 }

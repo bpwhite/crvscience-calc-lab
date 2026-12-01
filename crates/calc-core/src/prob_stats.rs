@@ -207,9 +207,152 @@ pub struct OlsRegressionSummary {
     pub residual_std_err: f64,
     pub slope_std_err: f64,
     pub t_statistic: f64,
+    pub f_statistic: f64,
+    pub slope_p_value: f64,
     pub slope_ci95_low: f64,
     pub slope_ci95_high: f64,
     pub durbin_watson: f64,
+}
+
+/// Evaluates the continued fraction for the regularized incomplete beta function `I_x(a, b)`
+/// via modified Lentz iteration.
+fn betacf(x: f64, a: f64, b: f64) -> f64 {
+    const MAX_IT: usize = 200;
+    const EPS: f64 = 3.0e-14;
+    const FPMIN: f64 = 1.0e-30;
+
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0_f64;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < FPMIN {
+        d = FPMIN;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+
+    for m in 1..=MAX_IT {
+        let mf = m as f64;
+        let m2 = 2.0 * mf;
+        let aa_even = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa_even * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa_even / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+
+        let aa_odd = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa_odd * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa_odd / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        let del = d * c;
+        h *= del;
+        if (del - 1.0).abs() < EPS {
+            break;
+        }
+    }
+    h
+}
+
+/// Regularized incomplete beta function `I_x(a, b)` for `x in [0, 1]` and `a, b > 0`.
+pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
+    if !x.is_finite() || !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+        return f64::NAN;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let ln_bt = ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (1.0 - x).ln();
+    let bt = ln_bt.exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (bt * betacf(x, a, b) / a).clamp(0.0, 1.0)
+    } else {
+        (1.0 - bt * betacf(1.0 - x, b, a) / b).clamp(0.0, 1.0)
+    }
+}
+
+/// Exact two-tailed Student-t p-value `P(|T_df| >= |t_stat|)` via `I_{df/(df+t^2)}(df/2, 1/2)`.
+pub fn student_t_two_tailed_p(t_stat: f64, df: usize) -> f64 {
+    if df == 0 || !t_stat.is_finite() {
+        return if t_stat.is_infinite() { 0.0 } else { f64::NAN };
+    }
+    let v = df as f64;
+    let x = v / (v + t_stat * t_stat);
+    regularized_incomplete_beta(x, 0.5 * v, 0.5).clamp(0.0, 1.0)
+}
+
+/// Acklam minimax rational approximation to the inverse standard normal CDF `Phi^{-1}(p)`.
+pub fn normal_quantile(p: f64) -> f64 {
+    if !p.is_finite() || p < 0.0 || p > 1.0 {
+        return f64::NAN;
+    }
+    if p == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if p == 1.0 {
+        return f64::INFINITY;
+    }
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_690e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239e0,
+    ];
+    const B: [f64; 5] = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838e0,
+        -2.549_732_539_343_734e0,
+        4.374_664_141_464_968e0,
+        2.938_163_982_698_783e0,
+    ];
+    const D: [f64; 4] = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996e0,
+        3.754_408_661_907_416e0,
+    ];
+    const P_LOW: f64 = 0.02425;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+
+    if p < P_LOW {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= P_HIGH {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
 }
 
 /// Two-sided 95% Student-t critical value `t_{0.975, df}` (exact table for small `df <= 30`,
@@ -299,6 +442,8 @@ pub fn fit_ols_linear(points: &[[f64; 2]]) -> Option<OlsRegressionSummary> {
     } else {
         0.0
     };
+    let f_statistic = t_statistic * t_statistic;
+    let slope_p_value = student_t_two_tailed_p(t_statistic, df_usize);
     let t_crit = student_t_crit_95(df_usize);
     let half_width = t_crit * slope_std_err;
     let slope_ci95_low = slope - half_width;
@@ -322,6 +467,8 @@ pub fn fit_ols_linear(points: &[[f64; 2]]) -> Option<OlsRegressionSummary> {
         residual_std_err,
         slope_std_err,
         t_statistic,
+        f_statistic,
+        slope_p_value,
         slope_ci95_low,
         slope_ci95_high,
         durbin_watson,
@@ -424,6 +571,33 @@ mod tests {
         assert!((fit.slope_ci95_high - (0.9 + t95 * expected_se_slope)).abs() < 1e-12);
         // sum (e_i - e_{i-1})^2 = (0.1)^2 + (1.1)^2 + (-1.9)^2 + (1.1)^2 = 6.04 => DW = 6.04 / 1.90
         assert!((fit.durbin_watson - (6.04 / 1.90)).abs() < 1e-12);
+        assert!((fit.f_statistic - fit.t_statistic * fit.t_statistic).abs() < 1e-9);
+        assert!(fit.slope_p_value > 0.01 && fit.slope_p_value < 0.05);
         assert!((student_t_crit_95(120) - 1.98).abs() < 0.01);
+    }
+
+    #[test]
+    fn student_t_p_value_and_normal_quantile_invert_exact_critical_values() {
+        for df in [1_usize, 3, 10, 30] {
+            let tc = student_t_crit_95(df);
+            let p = student_t_two_tailed_p(tc, df);
+            assert!(
+                (p - 0.05).abs() < 1e-6,
+                "Expected two-tailed p=0.05 at df={df}, t={tc}, got {p}"
+            );
+        }
+        assert!((student_t_two_tailed_p(0.0, 5) - 1.0).abs() < 1e-12);
+
+        for &prob in &[0.001, 0.025, 0.1, 0.5, 0.9, 0.975, 0.999] {
+            let z = normal_quantile(prob);
+            let back = normal_cdf(z, 0.0, 1.0);
+            assert!(
+                (back - prob).abs() < 2e-7,
+                "normal_cdf(normal_quantile({prob})) = {back}"
+            );
+        }
+        assert!(normal_quantile(0.0).is_infinite() && normal_quantile(0.0).is_sign_negative());
+        assert!(normal_quantile(1.0).is_infinite() && normal_quantile(1.0).is_sign_positive());
+        assert!(normal_quantile(-0.1).is_nan());
     }
 }
