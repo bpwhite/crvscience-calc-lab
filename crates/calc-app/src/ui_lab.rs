@@ -16,10 +16,10 @@
 use crate::math_render;
 use crate::theme::AcademicTheme;
 use calc_core::{
-    benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, binomial_pmf,
-    compute_bayes_binary, evaluate_1d_pde, evaluate_1d_pde_custom, evaluate_field_2d,
+    benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, benchmark_quadrature_convergence,
+    binomial_pmf, compute_bayes_binary, evaluate_1d_pde, evaluate_1d_pde_custom, evaluate_field_2d,
     exponential_cdf, exponential_pdf, extract_zero_level_segments, find_planar_equilibria,
-    fit_ols_linear, normal_cdf, normal_pdf, poisson_pmf, riemann_sum,
+    fit_ols_linear, gauss_legendre_integrate, normal_cdf, normal_pdf, poisson_pmf, riemann_sum,
     solve_planar_system_euler_timed, solve_planar_system_midpoint_timed, solve_planar_system_rk4,
     solve_planar_system_rk4_timed, taylor_polynomial_at, DistributionKind, EigenSpectrum2D,
     EquilibriumPoint, Expr, LabPreset, Mat2, OdeConvergenceBenchmark, PdeInitialProfile, PdeKind,
@@ -967,19 +967,37 @@ fn render_single_var_calc_lab(ui: &mut Ui, state: &mut LabState, theme: Academic
                     "Copy symbolic derivative f'(x) as LaTeX",
                 );
             });
-            ui.label(
-                RichText::new(format!(
-                    "Integral [{:.2}, {:.2}] ({}, N={}): {:.6}  |  Adaptive Simpson = {:.6}  |  |Error| = {:.2e}",
-                    state.calc_int_a,
-                    state.calc_int_b,
-                    state.calc_riemann_method.label(),
-                    state.calc_partitions,
-                    r_summary.estimate,
-                    r_summary.exact_simpson,
-                    r_summary.abs_error
-                ))
-                .monospace(),
-            );
+            ui.horizontal_wrapped(|ui| {
+                let gl8 = gauss_legendre_integrate(&parsed, "x", state.calc_int_a, state.calc_int_b, 8, 1);
+                ui.label(
+                    RichText::new(format!(
+                        "Integral [{:.2}, {:.2}] ({}, N={}): {:.6}  |  Adaptive Simpson = {:.6}  |  GL8(1-panel) = {:.6}  |  |Error| = {:.2e}",
+                        state.calc_int_a,
+                        state.calc_int_b,
+                        state.calc_riemann_method.label(),
+                        state.calc_partitions,
+                        r_summary.estimate,
+                        r_summary.exact_simpson,
+                        gl8,
+                        r_summary.abs_error
+                    ))
+                    .monospace(),
+                );
+                if ui
+                    .small_button("Export Quadrature JSON")
+                    .on_hover_text("Benchmark Left/Midpoint/Trapezoid/Simpson/Gauss-Legendre (2/4/8-pt) convergence orders to JSON")
+                    .clicked()
+                {
+                    state.export_quadrature_benchmark_dialog(false);
+                }
+                if ui
+                    .small_button("CSV")
+                    .on_hover_text("Export numerical quadrature convergence table to CSV")
+                    .clicked()
+                {
+                    state.export_quadrature_benchmark_dialog(true);
+                }
+            });
             if state.calc_show_taylor {
                 ui.label(
                     RichText::new(format!(
@@ -2379,6 +2397,42 @@ impl LabState {
             match bench.to_json_pretty() {
                 Ok(json) => save_text_via_dialog(
                     "calclab_pde_modal_benchmark.json",
+                    "JSON Benchmark",
+                    "json",
+                    &json,
+                ),
+                Err(e) => (true, format!("JSON serialize error: {e}")),
+            }
+        };
+        self.export_status_msg = Some(res);
+    }
+
+    pub fn export_quadrature_benchmark_dialog(&mut self, is_csv: bool) {
+        let Ok(expr) = Expr::parse(&self.calc_expr) else {
+            self.export_status_msg = Some((
+                true,
+                format!("Cannot parse integrand '{}' for quadrature benchmark.", self.calc_expr),
+            ));
+            return;
+        };
+        let bench = benchmark_quadrature_convergence(
+            &expr,
+            "x",
+            &self.calc_expr,
+            self.calc_int_a,
+            self.calc_int_b,
+        );
+        let res = if is_csv {
+            save_text_via_dialog(
+                "calclab_quadrature_benchmark.csv",
+                "CSV Table",
+                "csv",
+                &bench.to_csv(),
+            )
+        } else {
+            match bench.to_json_pretty() {
+                Ok(json) => save_text_via_dialog(
+                    "calclab_quadrature_benchmark.json",
                     "JSON Benchmark",
                     "json",
                     &json,

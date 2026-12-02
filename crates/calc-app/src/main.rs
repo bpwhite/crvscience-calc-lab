@@ -29,9 +29,9 @@ mod ui_roadmap;
 
 use app::{AppTab, CalcLabApp, NavCommand};
 use calc_core::{
-    benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, build_curriculum,
-    build_notation_lexicon, check_scalar_equivalence, compute_bayes_binary, evaluate_1d_pde,
-    fit_ols_linear, generate_notation_flash_question, normal_cdf, score_attempt,
+    benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, benchmark_quadrature_convergence,
+    build_curriculum, build_notation_lexicon, check_scalar_equivalence, compute_bayes_binary,
+    evaluate_1d_pde, fit_ols_linear, generate_notation_flash_question, normal_cdf, score_attempt,
     solve_planar_system_rk4, Expr, LearningRunRecord, Mat2, PdeInitialProfile, PdeKind,
     ProblemGenerator, ProfileStore, RunMode, ScienceDomain,
 };
@@ -303,9 +303,10 @@ fn cli_usage_text() -> String {
                --self-test                    Run headless curriculum, symbolic, ODE/PDE, and SQLite verification\n\
                --ode-benchmark                Run Euler vs Midpoint/RK2 vs RK4 step-halving convergence benchmark\n\
                --pde-benchmark                Run 1D Spectral Fourier PDE modal convergence benchmark (M=4..40)\n\
+               --quadrature-benchmark         Run Riemann / Composite Simpson / Gauss-Legendre (2/4/8-pt) convergence benchmark\n\
                --matrix-diag <a11,a12,a21,a22> Evaluate 2x2 SVD, kappa_2, rho(A) & phase portrait diagnostics\n\
-               --preset <NAME>                Preset for --ode-benchmark (harmonic, damped, lotka, vanderpol) or --pde-benchmark (heat, wave, advection)\n\
-               --format <table|json|csv>      Output format for --ode-benchmark / --pde-benchmark / --matrix-diag (default: table)\n\
+               --preset <NAME>                Preset for --ode-benchmark (harmonic, damped, lotka, vanderpol), --pde-benchmark (heat, wave, advection), or --quadrature-benchmark (sin, gaussian, poly, runge)\n\
+               --format <table|json|csv>      Output format for benchmarks or --matrix-diag (default: table)\n\
                --out <PATH>                   Optional file path to write benchmark or matrix output\n\
                --screenshot <PNG>             Render an offscreen 1600x1000 screenshot to <PNG> and exit\n\
                --screenshot-view <1|2|3>, --view <1|2|3>\n\
@@ -529,6 +530,11 @@ enum CliAction {
         format: String,
         out: Option<String>,
     },
+    QuadratureBenchmark {
+        preset: String,
+        format: String,
+        out: Option<String>,
+    },
     MatrixDiag {
         matrix_csv: String,
         format: String,
@@ -712,6 +718,73 @@ fn run_matrix_diag_cli(
     Ok(text)
 }
 
+fn run_quadrature_benchmark_cli(
+    preset: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let (label, expr_src, a, b) = match preset.to_ascii_lowercase().as_str() {
+        "sin" => ("sin(x) on [0, pi]", "sin(x)", 0.0, std::f64::consts::PI),
+        "gaussian" => ("exp(-x^2) on [0, 2]", "exp(-x^2)", 0.0, 2.0),
+        "poly" => ("x^7 - 2*x^3 + 1 on [0, 1]", "x^7 - 2*x^3 + 1", 0.0, 1.0),
+        "runge" => ("1 / (1 + 25*x^2) on [-1, 1]", "1 / (1 + 25*x^2)", -1.0, 1.0),
+        other => {
+            return Err(format!(
+                "Unknown quadrature preset '{other}'; expected sin, gaussian, poly, or runge."
+            ))
+        }
+    };
+    let expr = Expr::parse(expr_src)?;
+    let bench = benchmark_quadrature_convergence(&expr, "x", label, a, b);
+    let text = match format.to_ascii_lowercase().as_str() {
+        "json" => bench
+            .to_json_pretty()
+            .map_err(|e| format!("JSON serialize error: {e}"))?,
+        "csv" => bench.to_csv(),
+        "table" => {
+            let mut buf = format!(
+                "Numerical Quadrature Convergence Benchmark — {}\n\
+                 Ref(Adaptive Simpson) = {:.12} | Orders: Left={:.3}, Mid={:.3}, Trap={:.3}, Simpson={:.3} | GL8(1-panel) err={:.3e}\n\
+                 {:<20} {:>6} {:>6} {:>6} {:>16} {:>12} {:>8}\n",
+                bench.expression_label,
+                bench.reference_value,
+                bench.mean_order_left,
+                bench.mean_order_midpoint,
+                bench.mean_order_trapezoid,
+                bench.mean_order_simpson,
+                bench.gl8_single_panel_error,
+                "Method",
+                "Theory",
+                "Panels",
+                "Evals",
+                "Estimate",
+                "AbsError",
+                "EmpOrd"
+            );
+            for r in &bench.rows {
+                let ord = r
+                    .empirical_order
+                    .map(|o| format!("{o:.3}"))
+                    .unwrap_or_else(|| "-".to_string());
+                buf.push_str(&format!(
+                    "{:<20} {:>6} {:>6} {:>6} {:>16.10} {:>12.3e} {:>8}\n",
+                    r.method, r.theoretical_order, r.panels, r.func_evals, r.estimate, r.abs_error, ord
+                ));
+            }
+            buf
+        }
+        other => {
+            return Err(format!(
+                "Unsupported --quadrature-benchmark format '{other}'; expected table, json, or csv."
+            ))
+        }
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if args.len() <= 1 {
         return Ok(CliAction::Gui);
@@ -722,6 +795,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut self_test = false;
     let mut ode_benchmark = false;
     let mut pde_benchmark = false;
+    let mut quadrature_benchmark = false;
     let mut matrix_diag: Option<String> = None;
     let mut preset: Option<String> = None;
     let mut format: Option<String> = None;
@@ -766,6 +840,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     return Err("Duplicate option '--pde-benchmark'.".to_string());
                 }
                 pde_benchmark = true;
+                idx += 1;
+            }
+            "--quadrature-benchmark" => {
+                if quadrature_benchmark {
+                    return Err("Duplicate option '--quadrature-benchmark'.".to_string());
+                }
+                quadrature_benchmark = true;
                 idx += 1;
             }
             "--matrix-diag" => {
@@ -851,6 +932,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             || self_test
             || ode_benchmark
             || pde_benchmark
+            || quadrature_benchmark
             || matrix_diag.is_some()
             || screenshot_path.is_some()
             || view.is_some()
@@ -864,6 +946,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         if self_test
             || ode_benchmark
             || pde_benchmark
+            || quadrature_benchmark
             || matrix_diag.is_some()
             || screenshot_path.is_some()
             || view.is_some()
@@ -874,7 +957,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if self_test {
-        if ode_benchmark || pde_benchmark || matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
+        if ode_benchmark
+            || pde_benchmark
+            || quadrature_benchmark
+            || matrix_diag.is_some()
+            || screenshot_path.is_some()
+            || view.is_some()
+        {
             return Err(
                 "Option '--self-test' cannot be combined with screenshot or benchmark options.".to_string(),
             );
@@ -883,7 +972,12 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if ode_benchmark {
-        if pde_benchmark || matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
+        if pde_benchmark
+            || quadrature_benchmark
+            || matrix_diag.is_some()
+            || screenshot_path.is_some()
+            || view.is_some()
+        {
             return Err(
                 "Option '--ode-benchmark' cannot be combined with screenshot or other benchmark options.".to_string(),
             );
@@ -896,13 +990,30 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if pde_benchmark {
-        if matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
+        if quadrature_benchmark
+            || matrix_diag.is_some()
+            || screenshot_path.is_some()
+            || view.is_some()
+        {
             return Err(
-                "Option '--pde-benchmark' cannot be combined with screenshot or matrix-diag options.".to_string(),
+                "Option '--pde-benchmark' cannot be combined with screenshot or other benchmark options.".to_string(),
             );
         }
         return Ok(CliAction::PdeBenchmark {
             preset: preset.unwrap_or_else(|| "wave".to_string()),
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
+    if quadrature_benchmark {
+        if matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--quadrature-benchmark' cannot be combined with screenshot or matrix-diag options.".to_string(),
+            );
+        }
+        return Ok(CliAction::QuadratureBenchmark {
+            preset: preset.unwrap_or_else(|| "gaussian".to_string()),
             format: format.unwrap_or_else(|| "table".to_string()),
             out,
         });
@@ -922,7 +1033,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if preset.is_some() || format.is_some() || out.is_some() {
-        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark', '--pde-benchmark', or '--matrix-diag'.".to_string());
+        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark', '--pde-benchmark', '--quadrature-benchmark', or '--matrix-diag'.".to_string());
     }
 
     match (screenshot_path, view) {
@@ -1008,6 +1119,26 @@ fn main() -> eframe::Result<()> {
                 }
                 Err(err) => {
                     eprintln!("[CalcLab PDE Benchmark Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::QuadratureBenchmark {
+            preset,
+            format,
+            out,
+        } => {
+            match run_quadrature_benchmark_cli(&preset, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote quadrature convergence benchmark ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab Quadrature Benchmark Error] {err}");
                     std::process::exit(1);
                 }
             }
@@ -1247,5 +1378,17 @@ mod tests {
         let tbl = run_matrix_diag_cli("0.8,0.4,0.4,0.2", "table", None).expect("table matrix diag");
         assert!(tbl.contains("kappa_2 = inf"));
         assert!(run_matrix_diag_cli("1,2,3", "table", None).is_err());
+    }
+
+    #[test]
+    fn cli_quadrature_benchmark_runs_json_csv_and_table() {
+        let json =
+            run_quadrature_benchmark_cli("gaussian", "json", None).expect("json quadrature");
+        assert!(json.contains("\"calclab_quadrature_benchmark_v1\""));
+        let csv = run_quadrature_benchmark_cli("sin", "csv", None).expect("csv quadrature");
+        assert!(csv.contains("Gauss-Legendre 8-pt"));
+        let tbl = run_quadrature_benchmark_cli("poly", "table", None).expect("table quadrature");
+        assert!(tbl.contains("Numerical Quadrature Convergence Benchmark"));
+        assert!(run_quadrature_benchmark_cli("unknown", "table", None).is_err());
     }
 }

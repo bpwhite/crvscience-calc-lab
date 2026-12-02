@@ -32,10 +32,11 @@ pub use curriculum::{
 };
 pub use domains::ScienceDomain;
 pub use expr::{
-    adaptive_simpson, check_numeric_equivalence, check_scalar_equivalence,
-    check_vector2_equivalence, evaluate_field_2d, parse_vector2, plain_input_to_latex,
-    riemann_sum, taylor_polynomial_at, EvalEnv, Expr, FieldDiagnostics2D, MathFunc,
-    RiemannMethod, RiemannSummary,
+    adaptive_simpson, benchmark_quadrature_convergence, check_numeric_equivalence,
+    check_scalar_equivalence, check_vector2_equivalence, composite_simpson, evaluate_field_2d,
+    gauss_legendre_integrate, parse_vector2, plain_input_to_latex, riemann_sum,
+    taylor_polynomial_at, EvalEnv, Expr, FieldDiagnostics2D, MathFunc, QuadratureBenchmarkReport,
+    QuadratureMethodKind, QuadratureRow, RiemannMethod, RiemannSummary,
 };
 pub use generator::{
     AnswerFormat, GeneratedProblem, GradeOutcome, OperationKind, ProblemGenerator, SolutionStep,

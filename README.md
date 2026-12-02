@@ -54,6 +54,7 @@ cargo run --release -p calc-app
 | `--self-test` | Run headless verification of 48 modules × 6 domains (`288` problems), Notation Studio, symbolic differentiation, ODE/PDE/Matrix/Stats solvers, and SQLite ledger |
 | `--ode-benchmark` | Run Euler vs. Midpoint (RK2) vs. RK4 step-halving convergence benchmark (`--preset <harmonic\|damped\|lotka\|vanderpol>`, `--format <table\|json\|csv>`, `--out <PATH>`) |
 | `--pde-benchmark` | Run 1D Spectral Fourier-Galerkin PDE modal convergence benchmark across `M = 4..40` (`--preset <heat\|wave\|advection>`, `--format <table\|json\|csv>`, `--out <PATH>`) |
+| `--quadrature-benchmark` | Run Left/Midpoint/Trapezoid/Composite Simpson & Gauss-Legendre (`2`/`4`/`8`-pt) quadrature convergence benchmark (`--preset <sin\|gaussian\|poly\|runge>`, `--format <table\|json\|csv>`, `--out <PATH>`) |
 | `--matrix-diag <a11,a12,a21,a22>` | Evaluate $2 \times 2$ direct SVD, Frobenius norm, spectral radius $\rho(A)$, condition number $\kappa_2(A)$, and phase-portrait classification (`--format <table\|json>`, `--out <PATH>`) |
 | `--screenshot <PNG>` | Render a `1600x1000` offscreen RGBA PNG via `wgpu` and exit |
 | `--screenshot-view <1\|2\|3>`, `--view <1\|2\|3>` | Select offscreen view for `--screenshot`: `1` = Practice Walkthrough, `2` = ODE Phase Lab, `3` = Notation Studio |
@@ -65,7 +66,7 @@ cargo run --release -p calc-app
 - **Curriculum & Domain Framing**: 48 modules organized across 8 prerequisite-ordered stages (*0. Notation* through *VI. Prob & Stats*) with 6 domain lenses (*General Mathematics*, *Biology & Physiology*, *Physics & Mechanics*, *Chemistry & Kinetics*, *Ecology & Population Systems*, *Microbiology & Chemostats*).
 - **Symbolic & Numerical Engine (`calc-core`)**:
   - Recursive-descent expression parser with symbolic differentiation, algebraic simplification, LaTeX formatting, and live syntax/variable validation (`validate_input_syntax`).
-  - Adaptive Simpson quadrature with strict pole/domain `NaN` propagation (`adaptive_simpson`), Riemann & Darboux sums, and Taylor series expansion.
+  - Adaptive Simpson quadrature with strict pole/domain `NaN` propagation (`adaptive_simpson`), Composite Simpson, Gauss-Legendre (`2`/`4`/`8`-point) quadrature (`gauss_legendre_integrate`), panel-doubling convergence benchmarking (`benchmark_quadrature_convergence`, `--quadrature-benchmark`, GUI & `Ctrl+K` JSON/CSV exports), Riemann & Darboux sums, and Taylor series expansion.
   - Scale-invariant $2 \times 2$ matrix diagnostics (`Mat2`): direct singular-value decomposition via $(a_{11} \pm a_{22})^2 + (a_{21} \mp a_{12})^2$ avoiding $A^T A$ condition-number squaring, plus Frobenius norm $\|A\|_F$, condition number $\kappa_2(A)$, spectral radius $\rho(A)$, rank, and spectral phase classification.
   - Classical 4th-order Runge-Kutta (`RK4`), 2nd-order Midpoint (`RK2`), and Explicit Euler ODE integrators with step-halving empirical convergence-order benchmarking (`JSON`/`CSV` export), multi-start damped Newton-Raphson planar equilibria detection, and marching-squares nullclines.
   - 1D Spectral Fourier-Galerkin PDE solver (`HeatDiffusion`, `WaveEquation` with full displacement + kinetic mechanical energy conservation, and periodic `AdvectionDiffusion`) with live mode-spectrum visualization and `M = 4..40` modal convergence benchmarking (`--pde-benchmark`, GUI buttons, and `Ctrl+K` JSON/CSV exports).
@@ -75,7 +76,7 @@ cargo run --release -p calc-app
 
 ## Validation Metrics
 
-Verified deterministically by `cargo test --workspace --release` (`53 passed; 0 failed`: `calc-core` `23` unit + `4` validation, `calc-app` `26` unit) and logged in [`validation/calc_lab_validation_summary.json`](validation/calc_lab_validation_summary.json) & [`validation/rk4_convergence_table.csv`](validation/rk4_convergence_table.csv):
+Verified deterministically by `cargo test --workspace --release` (`56 passed; 0 failed`: `calc-core` `25` unit + `4` validation, `calc-app` `27` unit) and logged in [`validation/calc_lab_validation_summary.json`](validation/calc_lab_validation_summary.json) & [`validation/rk4_convergence_table.csv`](validation/rk4_convergence_table.csv):
 
 | Verification Suite | Key Measured Metric | Value |
 | :--- | :--- | :--- |

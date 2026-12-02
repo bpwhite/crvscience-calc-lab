@@ -1298,6 +1298,299 @@ pub fn adaptive_simpson(
     recurse(expr, var, a, b, eps, whole, fa, fb, fc, max_depth)
 }
 
+/// Evaluates composite Simpson's 1/3 rule over `[a, b]` using `n_subintervals` (rounded up to even >= 2).
+pub fn composite_simpson(expr: &Expr, var: &str, a: f64, b: f64, n_subintervals: usize) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        return f64::NAN;
+    }
+    let n = n_subintervals.max(2);
+    let n_even = if n % 2 == 0 { n } else { n + 1 };
+    let h = (b - a) / (n_even as f64);
+    let mut sum = expr.eval_1d(var, a) + expr.eval_1d(var, b);
+    for i in 1..n_even {
+        let x = a + (i as f64) * h;
+        let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+        sum += weight * expr.eval_1d(var, x);
+    }
+    (h / 3.0) * sum
+}
+
+/// Evaluates Gauss-Legendre quadrature on `[a, b]` using `order` nodes (`2`, `4`, or `8`) across `panels` subintervals.
+/// Single-panel Gauss-Legendre of order `m` integrates polynomials of degree `<= 2m - 1` exactly.
+pub fn gauss_legendre_integrate(
+    expr: &Expr,
+    var: &str,
+    a: f64,
+    b: f64,
+    order: usize,
+    panels: usize,
+) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        return f64::NAN;
+    }
+    const GL2_NODES: [f64; 2] = [-0.577_350_269_189_625_7, 0.577_350_269_189_625_7];
+    const GL2_WEIGHTS: [f64; 2] = [1.0, 1.0];
+
+    const GL4_NODES: [f64; 4] = [
+        -0.861_136_311_594_052_6,
+        -0.339_981_043_584_856_26,
+        0.339_981_043_584_856_26,
+        0.861_136_311_594_052_6,
+    ];
+    const GL4_WEIGHTS: [f64; 4] = [
+        0.347_854_845_137_453_85,
+        0.652_145_154_862_546_1,
+        0.652_145_154_862_546_1,
+        0.347_854_845_137_453_85,
+    ];
+
+    const GL8_NODES: [f64; 8] = [
+        -0.960_289_856_497_536_3,
+        -0.796_666_477_413_626_7,
+        -0.525_532_409_916_329,
+        -0.183_434_642_495_649_8,
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_3,
+    ];
+    const GL8_WEIGHTS: [f64; 8] = [
+        0.101_228_536_290_376_26,
+        0.222_381_034_453_374_47,
+        0.313_706_645_877_887_3,
+        0.362_683_783_378_362,
+        0.362_683_783_378_362,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_47,
+        0.101_228_536_290_376_26,
+    ];
+
+    let (nodes, weights): (&[f64], &[f64]) = match order {
+        0..=2 => (&GL2_NODES, &GL2_WEIGHTS),
+        3..=4 => (&GL4_NODES, &GL4_WEIGHTS),
+        _ => (&GL8_NODES, &GL8_WEIGHTS),
+    };
+
+    let p = panels.max(1);
+    let h = (b - a) / (p as f64);
+    let mut total = 0.0_f64;
+    for idx in 0..p {
+        let xl = a + (idx as f64) * h;
+        let xr = xl + h;
+        let mid = 0.5 * (xl + xr);
+        let half = 0.5 * (xr - xl);
+        let mut panel_sum = 0.0_f64;
+        for (&xi, &wi) in nodes.iter().zip(weights.iter()) {
+            let v = expr.eval_1d(var, mid + half * xi);
+            if !v.is_finite() {
+                return f64::NAN;
+            }
+            panel_sum += wi * v;
+        }
+        total += half * panel_sum;
+    }
+    total
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuadratureMethodKind {
+    LeftRiemann,
+    Midpoint,
+    Trapezoid,
+    CompositeSimpson,
+    GaussLegendre2,
+    GaussLegendre4,
+    GaussLegendre8,
+}
+
+impl QuadratureMethodKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LeftRiemann => "Left Riemann",
+            Self::Midpoint => "Midpoint",
+            Self::Trapezoid => "Trapezoid",
+            Self::CompositeSimpson => "Composite Simpson",
+            Self::GaussLegendre2 => "Gauss-Legendre 2-pt",
+            Self::GaussLegendre4 => "Gauss-Legendre 4-pt",
+            Self::GaussLegendre8 => "Gauss-Legendre 8-pt",
+        }
+    }
+
+    pub fn theoretical_order(self) -> u8 {
+        match self {
+            Self::LeftRiemann => 1,
+            Self::Midpoint | Self::Trapezoid => 2,
+            Self::CompositeSimpson | Self::GaussLegendre2 => 4,
+            Self::GaussLegendre4 => 8,
+            Self::GaussLegendre8 => 16,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuadratureRow {
+    pub method: String,
+    pub theoretical_order: u8,
+    pub panels: usize,
+    pub func_evals: usize,
+    pub estimate: f64,
+    pub abs_error: f64,
+    pub empirical_order: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuadratureBenchmarkReport {
+    pub schema_version: String,
+    pub expression_label: String,
+    pub a: f64,
+    pub b: f64,
+    pub reference_value: f64,
+    pub mean_order_left: f64,
+    pub mean_order_midpoint: f64,
+    pub mean_order_trapezoid: f64,
+    pub mean_order_simpson: f64,
+    pub gl8_single_panel_error: f64,
+    pub rows: Vec<QuadratureRow>,
+}
+
+impl QuadratureBenchmarkReport {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "expression_label,a,b,reference_value,method,theoretical_order,panels,func_evals,estimate,abs_error,empirical_order\n",
+        );
+        let label_esc = format!("\"{}\"", self.expression_label.replace('"', "\"\""));
+        for r in &self.rows {
+            let ord = r
+                .empirical_order
+                .map(|o| format!("{o:.6}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "{},{:.6},{:.6},{:.12},{},{},{},{},{:.12},{:.10e},{}\n",
+                label_esc,
+                self.a,
+                self.b,
+                self.reference_value,
+                r.method,
+                r.theoretical_order,
+                r.panels,
+                r.func_evals,
+                r.estimate,
+                r.abs_error,
+                ord,
+            ));
+        }
+        out
+    }
+}
+
+/// Benchmarks panel-doubling quadrature convergence across Left Riemann (`O(h)`), Midpoint/Trapezoid (`O(h^2)`),
+/// Composite Simpson (`O(h^4)`), and Gauss-Legendre 2/4/8-point rules against an adaptive Simpson reference.
+pub fn benchmark_quadrature_convergence(
+    expr: &Expr,
+    var: &str,
+    expr_label: &str,
+    a: f64,
+    b: f64,
+) -> QuadratureBenchmarkReport {
+    let ref_val = adaptive_simpson(expr, var, a, b, 1e-13, 18);
+    let composite_panels = [4_usize, 8, 16, 32, 64];
+    let gl_panels = [1_usize, 2, 4, 8];
+
+    let mut rows = Vec::new();
+
+    let mut run_method = |kind: QuadratureMethodKind, panels_list: &[usize]| -> f64 {
+        let mut prev_err: Option<f64> = None;
+        let mut orders = Vec::new();
+        for &n in panels_list {
+            let (est, evals) = match kind {
+                QuadratureMethodKind::LeftRiemann => {
+                    let s = riemann_sum(expr, var, a, b, n, RiemannMethod::Left);
+                    (s.estimate, n)
+                }
+                QuadratureMethodKind::Midpoint => {
+                    let s = riemann_sum(expr, var, a, b, n, RiemannMethod::Midpoint);
+                    (s.estimate, n)
+                }
+                QuadratureMethodKind::Trapezoid => {
+                    let s = riemann_sum(expr, var, a, b, n, RiemannMethod::Trapezoid);
+                    (s.estimate, n + 1)
+                }
+                QuadratureMethodKind::CompositeSimpson => {
+                    (composite_simpson(expr, var, a, b, n), n + 1)
+                }
+                QuadratureMethodKind::GaussLegendre2 => {
+                    (gauss_legendre_integrate(expr, var, a, b, 2, n), 2 * n)
+                }
+                QuadratureMethodKind::GaussLegendre4 => {
+                    (gauss_legendre_integrate(expr, var, a, b, 4, n), 4 * n)
+                }
+                QuadratureMethodKind::GaussLegendre8 => {
+                    (gauss_legendre_integrate(expr, var, a, b, 8, n), 8 * n)
+                }
+            };
+            let err = (est - ref_val).abs();
+            let emp_order = if let Some(pe) = prev_err {
+                if pe > 1e-13 && err > 1e-13 {
+                    let o = (pe / err).log2();
+                    if o.is_finite() {
+                        orders.push(o);
+                        Some(o)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            prev_err = Some(err);
+            rows.push(QuadratureRow {
+                method: kind.label().to_string(),
+                theoretical_order: kind.theoretical_order(),
+                panels: n,
+                func_evals: evals,
+                estimate: est,
+                abs_error: err,
+                empirical_order: emp_order,
+            });
+        }
+        if orders.is_empty() {
+            0.0
+        } else {
+            orders.iter().sum::<f64>() / (orders.len() as f64)
+        }
+    };
+
+    let mean_order_left = run_method(QuadratureMethodKind::LeftRiemann, &composite_panels);
+    let mean_order_midpoint = run_method(QuadratureMethodKind::Midpoint, &composite_panels);
+    let mean_order_trapezoid = run_method(QuadratureMethodKind::Trapezoid, &composite_panels);
+    let mean_order_simpson = run_method(QuadratureMethodKind::CompositeSimpson, &composite_panels);
+    let _ = run_method(QuadratureMethodKind::GaussLegendre2, &gl_panels);
+    let _ = run_method(QuadratureMethodKind::GaussLegendre4, &gl_panels);
+    let _ = run_method(QuadratureMethodKind::GaussLegendre8, &gl_panels);
+
+    let gl8_single_panel_error = (gauss_legendre_integrate(expr, var, a, b, 8, 1) - ref_val).abs();
+
+    QuadratureBenchmarkReport {
+        schema_version: "calclab_quadrature_benchmark_v1".to_string(),
+        expression_label: expr_label.to_string(),
+        a,
+        b,
+        reference_value: ref_val,
+        mean_order_left,
+        mean_order_midpoint,
+        mean_order_trapezoid,
+        mean_order_simpson,
+        gl8_single_panel_error,
+        rows,
+    }
+}
+
 /// Computes Taylor polynomial coefficients c_k = f^(k)(center) / k! for k = 0..=degree
 pub fn taylor_polynomial_at(
     expr: &Expr,
@@ -1481,5 +1774,49 @@ mod tests {
         let poly = Expr::parse("x^2").unwrap();
         let val = adaptive_simpson(&poly, "x", 0.0, 3.0, 1e-10, 12);
         assert!((val - 9.0).abs() < 1e-10, "got {val}");
+    }
+
+    #[test]
+    fn gauss_legendre_integrates_degree_2n_minus_1_polynomials_exactly() {
+        // GL4 is exact for degree <= 7: integral_0^1 x^7 dx = 1/8 = 0.125
+        let p7 = Expr::parse("x^7").expect("parse x^7");
+        let gl4 = gauss_legendre_integrate(&p7, "x", 0.0, 1.0, 4, 1);
+        assert!((gl4 - 0.125).abs() < 1e-14, "GL4 error on x^7: {gl4}");
+
+        // GL8 is exact for degree <= 15: integral_0^1 x^15 dx = 1/16 = 0.0625
+        let p15 = Expr::parse("x^15").expect("parse x^15");
+        let gl8 = gauss_legendre_integrate(&p15, "x", 0.0, 1.0, 8, 1);
+        assert!((gl8 - 0.0625).abs() < 1e-14, "GL8 error on x^15: {gl8}");
+    }
+
+    #[test]
+    fn quadrature_benchmark_verifies_empirical_orders_and_exports() {
+        let expr = Expr::parse("exp(-x^2)").expect("parse gaussian");
+        let report = benchmark_quadrature_convergence(&expr, "x", "exp(-x^2)", 0.0, 2.0);
+        assert_eq!(report.schema_version, "calclab_quadrature_benchmark_v1");
+        assert!(
+            (report.mean_order_midpoint - 2.0).abs() < 0.15,
+            "Midpoint order = {}",
+            report.mean_order_midpoint
+        );
+        assert!(
+            (report.mean_order_trapezoid - 2.0).abs() < 0.15,
+            "Trapezoid order = {}",
+            report.mean_order_trapezoid
+        );
+        assert!(
+            (report.mean_order_simpson - 4.0).abs() < 0.25,
+            "Simpson order = {}",
+            report.mean_order_simpson
+        );
+        assert!(
+            report.gl8_single_panel_error < 1e-9,
+            "GL8 single-panel error = {:.2e}",
+            report.gl8_single_panel_error
+        );
+        let json = report.to_json_pretty().expect("json ok");
+        assert!(json.contains("calclab_quadrature_benchmark_v1"));
+        let csv = report.to_csv();
+        assert!(csv.contains("Gauss-Legendre 8-pt"));
     }
 }

@@ -79,6 +79,8 @@ pub enum PaletteAction {
     ExportPdeCurvesCsv,
     ExportPdeBenchmarkJson,
     ExportPdeBenchmarkCsv,
+    ExportQuadratureBenchmarkJson,
+    ExportQuadratureBenchmarkCsv,
     ExportOlsRegressionCsv,
 }
 
@@ -216,6 +218,18 @@ pub fn build_palette_entries(catalog: &CurriculumCatalog) -> Vec<PaletteEntry> {
         "Export: 1D PDE Modal Convergence Benchmark (.csv)".to_string(),
         "Save M=4..40 spectral PDE modal convergence table to CSV".to_string(),
         PaletteAction::ExportPdeBenchmarkCsv,
+    );
+    push(
+        "Export",
+        "Export: Quadrature Convergence Benchmark (.json)".to_string(),
+        "Compare Left/Midpoint/Trapezoid/Simpson & Gauss-Legendre (2/4/8-pt) convergence to JSON".to_string(),
+        PaletteAction::ExportQuadratureBenchmarkJson,
+    );
+    push(
+        "Export",
+        "Export: Quadrature Convergence Benchmark (.csv)".to_string(),
+        "Save Riemann/Simpson/Gauss-Legendre convergence table to CSV".to_string(),
+        PaletteAction::ExportQuadratureBenchmarkCsv,
     );
     push(
         "Export",
@@ -633,6 +647,16 @@ impl CalcLabApp {
                 self.lab.ode_submode = OdePdeSubmode::PdeEvolution1D;
                 self.active_tab = AppTab::Lab;
                 self.lab.export_pde_benchmark_dialog(true);
+            }
+            PaletteAction::ExportQuadratureBenchmarkJson => {
+                self.lab.mode = LabMode::SingleVarCalculus;
+                self.active_tab = AppTab::Lab;
+                self.lab.export_quadrature_benchmark_dialog(false);
+            }
+            PaletteAction::ExportQuadratureBenchmarkCsv => {
+                self.lab.mode = LabMode::SingleVarCalculus;
+                self.active_tab = AppTab::Lab;
+                self.lab.export_quadrature_benchmark_dialog(true);
             }
             PaletteAction::ExportOlsRegressionCsv => {
                 self.active_tab = AppTab::Lab;
