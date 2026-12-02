@@ -475,6 +475,278 @@ pub fn fit_ols_linear(points: &[[f64; 2]]) -> Option<OlsRegressionSummary> {
     })
 }
 
+/// Evaluates the regularized lower incomplete gamma function `P(a, x) = gamma(a, x) / Gamma(a)`
+/// using the power series for `x < a + 1` and modified Lentz continued fraction for `x >= a + 1`.
+pub fn regularized_gamma_p(a: f64, x: f64) -> f64 {
+    if !a.is_finite() || !x.is_finite() || a <= 0.0 || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    const MAX_IT: usize = 300;
+    const EPS: f64 = 3.0e-14;
+    const FPMIN: f64 = 1.0e-30;
+    let gln = ln_gamma(a);
+
+    if x < a + 1.0 {
+        let mut ap = a;
+        let mut sum = 1.0 / a;
+        let mut del = sum;
+        for _ in 0..MAX_IT {
+            ap += 1.0;
+            del *= x / ap;
+            sum += del;
+            if del.abs() < sum.abs() * EPS {
+                break;
+            }
+        }
+        (sum * (-x + a * x.ln() - gln).exp()).clamp(0.0, 1.0)
+    } else {
+        let mut b = x + 1.0 - a;
+        let mut c = 1.0 / FPMIN;
+        let mut d = 1.0 / b.max(FPMIN);
+        let mut h = d;
+        for i in 1..=MAX_IT {
+            let fi = i as f64;
+            let an = -fi * (fi - a);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < FPMIN {
+                d = FPMIN;
+            }
+            c = b + an / c;
+            if c.abs() < FPMIN {
+                c = FPMIN;
+            }
+            d = 1.0 / d;
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() < EPS {
+                break;
+            }
+        }
+        let q = ((-x + a * x.ln() - gln).exp() * h).clamp(0.0, 1.0);
+        (1.0 - q).clamp(0.0, 1.0)
+    }
+}
+
+/// Exact upper-tail p-value `P(Chi^2_df >= chi2)` via the regularized incomplete gamma function.
+pub fn chi_square_upper_tail_p(chi2: f64, df: usize) -> f64 {
+    if !chi2.is_finite() || df == 0 {
+        return f64::NAN;
+    }
+    if chi2 <= 0.0 {
+        return 1.0;
+    }
+    (1.0 - regularized_gamma_p(0.5 * (df as f64), 0.5 * chi2)).clamp(0.0, 1.0)
+}
+
+/// Two-tailed Student-t p-value for arbitrary positive real degrees of freedom `df_real`
+/// (supporting Welch-Satterthwaite fractional degrees of freedom).
+pub fn student_t_two_tailed_p_real(t_stat: f64, df_real: f64) -> f64 {
+    if !t_stat.is_finite() || !df_real.is_finite() || df_real <= 0.0 {
+        return f64::NAN;
+    }
+    let t2 = t_stat * t_stat;
+    let x = df_real / (df_real + t2);
+    regularized_incomplete_beta(x, 0.5 * df_real, 0.5).clamp(0.0, 1.0)
+}
+
+/// Critical value `t_{1 - alpha/2, df_real}` solving `student_t_two_tailed_p_real(t, df_real) = alpha`.
+pub fn student_t_critical_two_tailed(alpha: f64, df_real: f64) -> f64 {
+    if !alpha.is_finite() || !df_real.is_finite() || alpha <= 0.0 || alpha >= 1.0 || df_real <= 0.0 {
+        return f64::NAN;
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = 4.0_f64;
+    while student_t_two_tailed_p_real(hi, df_real) > alpha && hi < 1.0e6 {
+        hi *= 2.0;
+    }
+    for _ in 0..72 {
+        let mid = 0.5 * (lo + hi);
+        if student_t_two_tailed_p_real(mid, df_real) > alpha {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TwoSampleInferenceSummary {
+    pub schema: String,
+    pub n_a: usize,
+    pub n_b: usize,
+    pub mean_a: f64,
+    pub mean_b: f64,
+    pub sd_a: f64,
+    pub sd_b: f64,
+    pub diff_mean: f64,
+    pub se_diff_welch: f64,
+    pub t_welch: f64,
+    pub df_welch: f64,
+    pub p_value_welch: f64,
+    pub alpha: f64,
+    pub ci_low: f64,
+    pub ci_high: f64,
+    pub cohens_d: f64,
+    pub hedges_g: f64,
+    pub achieved_power_approx: f64,
+}
+
+impl TwoSampleInferenceSummary {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        format!(
+            "n_a,n_b,mean_a,mean_b,sd_a,sd_b,diff_mean,se_diff_welch,t_welch,df_welch,p_value_welch,alpha,ci_low,ci_high,cohens_d,hedges_g,achieved_power_approx\n\
+             {},{},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.8},{:.6},{:.8e},{:.4},{:.8},{:.8},{:.6},{:.6},{:.6}\n",
+            self.n_a,
+            self.n_b,
+            self.mean_a,
+            self.mean_b,
+            self.sd_a,
+            self.sd_b,
+            self.diff_mean,
+            self.se_diff_welch,
+            self.t_welch,
+            self.df_welch,
+            self.p_value_welch,
+            self.alpha,
+            self.ci_low,
+            self.ci_high,
+            self.cohens_d,
+            self.hedges_g,
+            self.achieved_power_approx,
+        )
+    }
+}
+
+/// Runs a two-sample unequal-variance Welch's t-test with exact Welch-Satterthwaite fractional
+/// degrees of freedom, exact two-sided `(1 - alpha)` confidence interval for `mu_A - mu_B`,
+/// pooled Cohen's `d`, small-sample bias-corrected Hedges' `g`, and achieved power approximation.
+pub fn run_two_sample_inference(
+    sample_a: &[f64],
+    sample_b: &[f64],
+    alpha: f64,
+) -> Option<TwoSampleInferenceSummary> {
+    let a: Vec<f64> = sample_a.iter().copied().filter(|v| v.is_finite()).collect();
+    let b: Vec<f64> = sample_b.iter().copied().filter(|v| v.is_finite()).collect();
+    let n_a = a.len();
+    let n_b = b.len();
+    if n_a < 2 || n_b < 2 || !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+        return None;
+    }
+
+    let mean_a = a.iter().sum::<f64>() / (n_a as f64);
+    let mean_b = b.iter().sum::<f64>() / (n_b as f64);
+    let var_a = a.iter().map(|x| (x - mean_a).powi(2)).sum::<f64>() / ((n_a - 1) as f64);
+    let var_b = b.iter().map(|x| (x - mean_b).powi(2)).sum::<f64>() / ((n_b - 1) as f64);
+    let sd_a = var_a.sqrt();
+    let sd_b = var_b.sqrt();
+
+    let v_a = var_a / (n_a as f64);
+    let v_b = var_b / (n_b as f64);
+    let v_sum = v_a + v_b;
+    let diff_mean = mean_a - mean_b;
+    let se_diff_welch = v_sum.sqrt();
+
+    let (t_welch, df_welch) = if se_diff_welch > 1e-15 {
+        let num = v_sum * v_sum;
+        let den = (v_a * v_a) / ((n_a - 1) as f64) + (v_b * v_b) / ((n_b - 1) as f64);
+        let df = if den > 1e-30 {
+            (num / den).max(1.0)
+        } else {
+            (n_a + n_b - 2) as f64
+        };
+        (diff_mean / se_diff_welch, df)
+    } else if diff_mean.abs() > 1e-15 {
+        (diff_mean.signum() * 1e12, (n_a + n_b - 2) as f64)
+    } else {
+        (0.0, (n_a + n_b - 2) as f64)
+    };
+
+    let p_value_welch = student_t_two_tailed_p_real(t_welch, df_welch);
+    let t_crit = student_t_critical_two_tailed(alpha, df_welch);
+    let half_w = t_crit * se_diff_welch;
+    let ci_low = diff_mean - half_w;
+    let ci_high = diff_mean + half_w;
+
+    let df_pooled = (n_a + n_b - 2) as f64;
+    let s_pooled = ((((n_a - 1) as f64) * var_a + ((n_b - 1) as f64) * var_b) / df_pooled).sqrt();
+    let cohens_d = if s_pooled > 1e-15 {
+        diff_mean / s_pooled
+    } else {
+        0.0
+    };
+    let j_corr = 1.0 - 3.0 / (4.0 * df_pooled - 1.0);
+    let hedges_g = cohens_d * j_corr;
+
+    let z_crit = normal_quantile(1.0 - 0.5 * alpha);
+    let ncp = t_welch.abs();
+    let power = (1.0 - normal_cdf(z_crit - ncp, 0.0, 1.0) + normal_cdf(-z_crit - ncp, 0.0, 1.0))
+        .clamp(0.0, 1.0);
+
+    Some(TwoSampleInferenceSummary {
+        schema: "calclab_two_sample_welch_v1".to_string(),
+        n_a,
+        n_b,
+        mean_a,
+        mean_b,
+        sd_a,
+        sd_b,
+        diff_mean,
+        se_diff_welch,
+        t_welch,
+        df_welch,
+        p_value_welch,
+        alpha,
+        ci_low,
+        ci_high,
+        cohens_d,
+        hedges_g,
+        achieved_power_approx: power,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ChiSquareGoodnessOfFit {
+    pub bins: usize,
+    pub df: usize,
+    pub chi_square: f64,
+    pub p_value: f64,
+}
+
+/// Pearson Chi-Square goodness-of-fit test over `k >= 2` bins with strictly positive expected counts.
+pub fn goodness_of_fit_chi_square(
+    observed: &[f64],
+    expected: &[f64],
+) -> Option<ChiSquareGoodnessOfFit> {
+    if observed.len() != expected.len() || observed.len() < 2 {
+        return None;
+    }
+    let mut chi2 = 0.0_f64;
+    for (&o, &e) in observed.iter().zip(expected.iter()) {
+        if !o.is_finite() || !e.is_finite() || o < 0.0 || e <= 0.0 {
+            return None;
+        }
+        let d = o - e;
+        chi2 += (d * d) / e;
+    }
+    let df = observed.len() - 1;
+    let p_value = chi_square_upper_tail_p(chi2, df);
+    Some(ChiSquareGoodnessOfFit {
+        bins: observed.len(),
+        df,
+        chi_square: chi2,
+        p_value,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +871,47 @@ mod tests {
         assert!(normal_quantile(0.0).is_infinite() && normal_quantile(0.0).is_sign_negative());
         assert!(normal_quantile(1.0).is_infinite() && normal_quantile(1.0).is_sign_positive());
         assert!(normal_quantile(-0.1).is_nan());
+    }
+
+    #[test]
+    fn regularized_gamma_and_chi_square_match_analytical_identities() {
+        // For df = 2, Chi^2_2 is Exp(rate=0.5), so P(Chi^2_2 >= x) = exp(-x / 2) exactly.
+        for &x in &[0.2, 1.0, 3.5, 9.21034, 18.0] {
+            let p = chi_square_upper_tail_p(x, 2);
+            let exact = (-0.5 * x).exp();
+            assert!(
+                (p - exact).abs() < 1e-12,
+                "chi_square_upper_tail_p({x}, 2)={p} vs exact={exact}"
+            );
+        }
+        // Fair-die Pearson Chi-Square goodness-of-fit sanity
+        let gof = goodness_of_fit_chi_square(
+            &[10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+            &[10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+        )
+        .expect("exact uniform fit");
+        assert_eq!(gof.df, 5);
+        assert!((gof.chi_square - 0.0).abs() < 1e-12);
+        assert!((gof.p_value - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn two_sample_welch_inference_computes_exact_t_df_ci_and_hedges_g() {
+        let a = [12.1, 13.4, 12.8, 14.0, 13.2, 12.9];
+        let b = [10.2, 9.8, 10.5, 11.1, 10.0, 10.4];
+        let res = run_two_sample_inference(&a, &b, 0.05).expect("valid Welch test");
+        assert_eq!(res.n_a, 6);
+        assert_eq!(res.n_b, 6);
+        assert!(res.diff_mean > 2.5);
+        assert!(res.t_welch > 7.0);
+        assert!(res.df_welch > 8.0 && res.df_welch <= 10.0);
+        assert!(res.p_value_welch < 1e-4);
+        assert!(res.ci_low > 0.0 && res.ci_low < res.diff_mean && res.ci_high > res.diff_mean);
+        assert!(res.cohens_d > 3.0 && res.hedges_g < res.cohens_d && res.hedges_g > 2.5);
+        assert!(res.achieved_power_approx > 0.99);
+        assert!(res.to_csv().contains("n_a,n_b,mean_a"));
+
+        // Insufficient sample guard
+        assert!(run_two_sample_inference(&[1.0], &[2.0, 3.0], 0.05).is_none());
     }
 }

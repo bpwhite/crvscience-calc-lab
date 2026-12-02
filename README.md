@@ -56,6 +56,7 @@ cargo run --release -p calc-app
 | `--pde-benchmark` | Run 1D Spectral Fourier-Galerkin PDE modal convergence benchmark across `M = 4..40` (`--preset <heat\|wave\|advection>`, `--format <table\|json\|csv>`, `--out <PATH>`) |
 | `--quadrature-benchmark` | Run Left/Midpoint/Trapezoid/Composite Simpson & Gauss-Legendre (`2`/`4`/`8`-pt) quadrature convergence benchmark (`--preset <sin\|gaussian\|poly\|runge>`, `--format <table\|json\|csv>`, `--out <PATH>`) |
 | `--matrix-diag <a11,a12,a21,a22>` | Evaluate $2 \times 2$ direct SVD, Frobenius norm, spectral radius $\rho(A)$, condition number $\kappa_2(A)$, and phase-portrait classification (`--format <table\|json>`, `--out <PATH>`) |
+| `--two-sample <A;B>` | Run two-sample Welch's $t$-test, Welch–Satterthwaite fractional $\text{df}$, exact 95% CI, Cohen's $d$, Hedges' $g$, and achieved power (`--format <table\|json\|csv>`, `--out <PATH>`) |
 | `--screenshot <PNG>` | Render a `1600x1000` offscreen RGBA PNG via `wgpu` and exit |
 | `--screenshot-view <1\|2\|3>`, `--view <1\|2\|3>` | Select offscreen view for `--screenshot`: `1` = Practice Walkthrough, `2` = ODE Phase Lab, `3` = Notation Studio |
 
@@ -70,13 +71,13 @@ cargo run --release -p calc-app
   - Scale-invariant $2 \times 2$ matrix diagnostics (`Mat2`): direct singular-value decomposition via $(a_{11} \pm a_{22})^2 + (a_{21} \mp a_{12})^2$ avoiding $A^T A$ condition-number squaring, plus Frobenius norm $\|A\|_F$, condition number $\kappa_2(A)$, spectral radius $\rho(A)$, rank, and spectral phase classification.
   - Classical 4th-order Runge-Kutta (`RK4`), 2nd-order Midpoint (`RK2`), and Explicit Euler ODE integrators with step-halving empirical convergence-order benchmarking (`JSON`/`CSV` export), multi-start damped Newton-Raphson planar equilibria detection, and marching-squares nullclines.
   - 1D Spectral Fourier-Galerkin PDE solver (`HeatDiffusion`, `WaveEquation` with full displacement + kinetic mechanical energy conservation, and periodic `AdvectionDiffusion`) with live mode-spectrum visualization and `M = 4..40` modal convergence benchmarking (`--pde-benchmark`, GUI buttons, and `Ctrl+K` JSON/CSV exports).
-  - $O(1)$ Lanczos $\ln\Gamma(z)$ / $\ln(k!)$ estimator (`ln_gamma`, `ln_factorial`), regularized incomplete beta $I_x(a, b)$ (`regularized_incomplete_beta`), exact two-tailed Student-$t$ $p$-values (`student_t_two_tailed_p`), Acklam inverse normal CDF (`normal_quantile`), Normal/Exponential/Poisson/Binomial evaluators, Bayesian binary updating, and filtered OLS linear regression (`n >= 3`, $\text{df} = n - 2 \ge 1$) with slope SE, $t$-statistic, $F$-statistic, exact $p$-value, 95% Student-$t$ CI, Durbin-Watson autocorrelation, and `Ctrl+K` CSV export.
+  - $O(1)$ Lanczos $\ln\Gamma(z)$ / $\ln(k!)$ estimator (`ln_gamma`, `ln_factorial`), regularized incomplete beta $I_x(a, b)$ (`regularized_incomplete_beta`), regularized lower incomplete gamma $P(a, x)$ & exact $\chi^2$ goodness-of-fit (`regularized_gamma_p`, `chi_square_upper_tail_p`, `goodness_of_fit_chi_square`), exact two-tailed Student-$t$ $p$-values & critical quantiles (`student_t_two_tailed_p`, `student_t_critical_two_tailed`), two-sample Welch's $t$-test with Hedges' $g$ & power (`run_two_sample_inference`, `--two-sample` CLI), Acklam inverse normal CDF (`normal_quantile`), Normal/Exponential/Poisson/Binomial evaluators, Bayesian binary updating, and filtered OLS linear regression (`n >= 3`, $\text{df} = n - 2 \ge 1$) with slope SE, $t$-statistic, $F$-statistic, exact $p$-value, 95% Student-$t$ CI, Durbin-Watson autocorrelation, and `Ctrl+K` CSV export.
 
 ---
 
 ## Validation Metrics
 
-Verified deterministically by `cargo test --workspace --release` (`56 passed; 0 failed`: `calc-core` `25` unit + `4` validation, `calc-app` `27` unit) and logged in [`validation/calc_lab_validation_summary.json`](validation/calc_lab_validation_summary.json) & [`validation/rk4_convergence_table.csv`](validation/rk4_convergence_table.csv):
+Verified deterministically by `cargo test --workspace --release` (`59 passed; 0 failed`: `calc-core` `27` unit + `4` validation, `calc-app` `28` unit) and logged in [`validation/calc_lab_validation_summary.json`](validation/calc_lab_validation_summary.json) & [`validation/rk4_convergence_table.csv`](validation/rk4_convergence_table.csv):
 
 | Verification Suite | Key Measured Metric | Value |
 | :--- | :--- | :--- |

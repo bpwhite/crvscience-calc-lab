@@ -62,10 +62,13 @@ pub use ode_pde::{
     PdeInitialProfile, PdeKind, PdeModeConvergenceRow, PdeSnapshot,
 };
 pub use prob_stats::{
-    binomial_pmf, compute_bayes_binary, erf_approx, exponential_cdf, exponential_pdf,
-    fit_ols_linear, ln_factorial, ln_gamma, normal_cdf, normal_pdf, normal_quantile, poisson_pmf,
-    regularized_incomplete_beta, student_t_crit_95, student_t_two_tailed_p,
-    BayesDiagnosticSummary, DistributionKind, OlsRegressionSummary,
+    binomial_pmf, chi_square_upper_tail_p, compute_bayes_binary, erf_approx, exponential_cdf,
+    exponential_pdf, fit_ols_linear, goodness_of_fit_chi_square, ln_factorial, ln_gamma,
+    normal_cdf, normal_pdf, normal_quantile, poisson_pmf, regularized_gamma_p,
+    regularized_incomplete_beta, run_two_sample_inference, student_t_crit_95,
+    student_t_critical_two_tailed, student_t_two_tailed_p, student_t_two_tailed_p_real,
+    BayesDiagnosticSummary, ChiSquareGoodnessOfFit, DistributionKind, OlsRegressionSummary,
+    TwoSampleInferenceSummary,
 };
 pub use runs::{
     format_run_scope, score_attempt, LearningRunRecord, RunMode, ScoreDelta,

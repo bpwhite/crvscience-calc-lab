@@ -31,9 +31,9 @@ use app::{AppTab, CalcLabApp, NavCommand};
 use calc_core::{
     benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, benchmark_quadrature_convergence,
     build_curriculum, build_notation_lexicon, check_scalar_equivalence, compute_bayes_binary,
-    evaluate_1d_pde, fit_ols_linear, generate_notation_flash_question, normal_cdf, score_attempt,
-    solve_planar_system_rk4, Expr, LearningRunRecord, Mat2, PdeInitialProfile, PdeKind,
-    ProblemGenerator, ProfileStore, RunMode, ScienceDomain,
+    evaluate_1d_pde, fit_ols_linear, generate_notation_flash_question, normal_cdf,
+    run_two_sample_inference, score_attempt, solve_planar_system_rk4, Expr, LearningRunRecord,
+    Mat2, PdeInitialProfile, PdeKind, ProblemGenerator, ProfileStore, RunMode, ScienceDomain,
 };
 use chrono::Utc;
 
@@ -305,8 +305,9 @@ fn cli_usage_text() -> String {
                --pde-benchmark                Run 1D Spectral Fourier PDE modal convergence benchmark (M=4..40)\n\
                --quadrature-benchmark         Run Riemann / Composite Simpson / Gauss-Legendre (2/4/8-pt) convergence benchmark\n\
                --matrix-diag <a11,a12,a21,a22> Evaluate 2x2 SVD, kappa_2, rho(A) & phase portrait diagnostics\n\
+               --two-sample <A;B>             Run Welch two-sample t-test, Hedges' g, 95% CI & power (comma lists separated by ';')\n\
                --preset <NAME>                Preset for --ode-benchmark (harmonic, damped, lotka, vanderpol), --pde-benchmark (heat, wave, advection), or --quadrature-benchmark (sin, gaussian, poly, runge)\n\
-               --format <table|json|csv>      Output format for benchmarks or --matrix-diag (default: table)\n\
+               --format <table|json|csv>      Output format for benchmarks, --matrix-diag, or --two-sample (default: table)\n\
                --out <PATH>                   Optional file path to write benchmark or matrix output\n\
                --screenshot <PNG>             Render an offscreen 1600x1000 screenshot to <PNG> and exit\n\
                --screenshot-view <1|2|3>, --view <1|2|3>\n\
@@ -537,6 +538,11 @@ enum CliAction {
     },
     MatrixDiag {
         matrix_csv: String,
+        format: String,
+        out: Option<String>,
+    },
+    TwoSample {
+        samples_spec: String,
         format: String,
         out: Option<String>,
     },
@@ -785,6 +791,84 @@ fn run_quadrature_benchmark_cli(
     Ok(text)
 }
 
+fn run_two_sample_cli(
+    samples_spec: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let mut halves = samples_spec.split(';');
+    let raw_a = halves
+        .next()
+        .ok_or_else(|| "Expected '<a1,a2,...;b1,b2,...>' for --two-sample.".to_string())?;
+    let raw_b = halves
+        .next()
+        .ok_or_else(|| "Expected semicolon ';' separating sample A and sample B in --two-sample.".to_string())?;
+    if halves.next().is_some() {
+        return Err("Expected exactly two semicolon-separated groups in --two-sample.".to_string());
+    }
+    let parse_vec = |raw: &str, label: &str| -> Result<Vec<f64>, String> {
+        let mut vals = Vec::new();
+        for tok in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let v = tok
+                .parse::<f64>()
+                .map_err(|e| format!("Invalid number '{tok}' in sample {label}: {e}"))?;
+            if !v.is_finite() {
+                return Err(format!("Non-finite value '{tok}' in sample {label}."));
+            }
+            vals.push(v);
+        }
+        if vals.len() < 2 {
+            return Err(format!("Sample {label} requires at least 2 finite values."));
+        }
+        Ok(vals)
+    };
+    let a = parse_vec(raw_a, "A")?;
+    let b = parse_vec(raw_b, "B")?;
+    let summary = run_two_sample_inference(&a, &b, 0.05)
+        .ok_or_else(|| "Failed to evaluate two-sample Welch inference.".to_string())?;
+
+    let text = match format.to_ascii_lowercase().as_str() {
+        "json" => summary
+            .to_json_pretty()
+            .map_err(|e| format!("JSON serialize error: {e}"))?,
+        "csv" => summary.to_csv(),
+        "table" => format!(
+            "Two-Sample Welch's t-Test & Effect-Size Audit (alpha = {:.2})\n\
+             Sample A (n={}): mean = {:.6}, SD = {:.6}\n\
+             Sample B (n={}): mean = {:.6}, SD = {:.6}\n\
+             Diff (A - B) = {:+.6} (SE = {:.6}), 95% CI = [{:+.6}, {:+.6}]\n\
+             Welch t = {:+.6}, df = {:.4}, two-tailed p = {:.6e}\n\
+             Cohen's d = {:+.4}, Hedges' g = {:+.4}, approx power = {:.4}\n",
+            summary.alpha,
+            summary.n_a,
+            summary.mean_a,
+            summary.sd_a,
+            summary.n_b,
+            summary.mean_b,
+            summary.sd_b,
+            summary.diff_mean,
+            summary.se_diff_welch,
+            summary.ci_low,
+            summary.ci_high,
+            summary.t_welch,
+            summary.df_welch,
+            summary.p_value_welch,
+            summary.cohens_d,
+            summary.hedges_g,
+            summary.achieved_power_approx,
+        ),
+        other => {
+            return Err(format!(
+                "Unsupported --two-sample format '{other}'; expected table, json, or csv."
+            ))
+        }
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if args.len() <= 1 {
         return Ok(CliAction::Gui);
@@ -797,6 +881,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut pde_benchmark = false;
     let mut quadrature_benchmark = false;
     let mut matrix_diag: Option<String> = None;
+    let mut two_sample: Option<String> = None;
     let mut preset: Option<String> = None;
     let mut format: Option<String> = None;
     let mut out: Option<String> = None;
@@ -857,6 +942,16 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     return Err("Missing 4 comma-separated values after '--matrix-diag'.".to_string());
                 };
                 matrix_diag = Some(raw.to_string());
+                idx += 2;
+            }
+            "--two-sample" => {
+                if two_sample.is_some() {
+                    return Err("Duplicate option '--two-sample'.".to_string());
+                }
+                let Some(raw) = args.get(idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    return Err("Missing '<a1,a2,...;b1,b2,...>' after '--two-sample'.".to_string());
+                };
+                two_sample = Some(raw.to_string());
                 idx += 2;
             }
             "--preset" => {
@@ -934,6 +1029,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             || pde_benchmark
             || quadrature_benchmark
             || matrix_diag.is_some()
+            || two_sample.is_some()
             || screenshot_path.is_some()
             || view.is_some()
         {
@@ -948,6 +1044,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             || pde_benchmark
             || quadrature_benchmark
             || matrix_diag.is_some()
+            || two_sample.is_some()
             || screenshot_path.is_some()
             || view.is_some()
         {
@@ -961,6 +1058,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             || pde_benchmark
             || quadrature_benchmark
             || matrix_diag.is_some()
+            || two_sample.is_some()
             || screenshot_path.is_some()
             || view.is_some()
         {
@@ -975,6 +1073,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         if pde_benchmark
             || quadrature_benchmark
             || matrix_diag.is_some()
+            || two_sample.is_some()
             || screenshot_path.is_some()
             || view.is_some()
         {
@@ -992,6 +1091,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if pde_benchmark {
         if quadrature_benchmark
             || matrix_diag.is_some()
+            || two_sample.is_some()
             || screenshot_path.is_some()
             || view.is_some()
         {
@@ -1007,7 +1107,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if quadrature_benchmark {
-        if matrix_diag.is_some() || screenshot_path.is_some() || view.is_some() {
+        if matrix_diag.is_some() || two_sample.is_some() || screenshot_path.is_some() || view.is_some() {
             return Err(
                 "Option '--quadrature-benchmark' cannot be combined with screenshot or matrix-diag options.".to_string(),
             );
@@ -1020,9 +1120,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if let Some(matrix_csv) = matrix_diag {
-        if preset.is_some() || screenshot_path.is_some() || view.is_some() {
+        if two_sample.is_some() || preset.is_some() || screenshot_path.is_some() || view.is_some() {
             return Err(
-                "Option '--matrix-diag' cannot be combined with preset or screenshot options.".to_string(),
+                "Option '--matrix-diag' cannot be combined with preset, two-sample, or screenshot options.".to_string(),
             );
         }
         return Ok(CliAction::MatrixDiag {
@@ -1032,8 +1132,21 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         });
     }
 
+    if let Some(samples_spec) = two_sample {
+        if preset.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--two-sample' cannot be combined with preset or screenshot options.".to_string(),
+            );
+        }
+        return Ok(CliAction::TwoSample {
+            samples_spec,
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
     if preset.is_some() || format.is_some() || out.is_some() {
-        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark', '--pde-benchmark', '--quadrature-benchmark', or '--matrix-diag'.".to_string());
+        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark', '--pde-benchmark', '--quadrature-benchmark', '--matrix-diag', or '--two-sample'.".to_string());
     }
 
     match (screenshot_path, view) {
@@ -1159,6 +1272,26 @@ fn main() -> eframe::Result<()> {
                 }
                 Err(err) => {
                     eprintln!("[CalcLab Matrix Diagnostics Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::TwoSample {
+            samples_spec,
+            format,
+            out,
+        } => {
+            match run_two_sample_cli(&samples_spec, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote two-sample Welch inference ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab Two-Sample Error] {err}");
                     std::process::exit(1);
                 }
             }
@@ -1390,5 +1523,19 @@ mod tests {
         let tbl = run_quadrature_benchmark_cli("poly", "table", None).expect("table quadrature");
         assert!(tbl.contains("Numerical Quadrature Convergence Benchmark"));
         assert!(run_quadrature_benchmark_cli("unknown", "table", None).is_err());
+    }
+
+    #[test]
+    fn cli_two_sample_welch_runs_table_json_and_csv() {
+        let json = run_two_sample_cli("12.1,13.4,12.8,14.0;10.2,9.8,10.5,11.1", "json", None)
+            .expect("json two-sample");
+        assert!(json.contains("\"calclab_two_sample_welch_v1\""));
+        let csv = run_two_sample_cli("12.1,13.4,12.8;10.2,9.8,10.5", "csv", None)
+            .expect("csv two-sample");
+        assert!(csv.contains("t_welch,df_welch,p_value_welch"));
+        let tbl = run_two_sample_cli("5.0,6.0,7.0;1.0,2.0,3.0", "table", None)
+            .expect("table two-sample");
+        assert!(tbl.contains("Two-Sample Welch's t-Test"));
+        assert!(run_two_sample_cli("1.0,2.0", "table", None).is_err());
     }
 }
