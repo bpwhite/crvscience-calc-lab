@@ -1704,6 +1704,368 @@ pub fn evaluate_field_2d(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RootMethodKind {
+    Bisection,
+    Secant,
+    NewtonRaphson,
+    Brent,
+}
+
+impl RootMethodKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bisection => "Bisection",
+            Self::Secant => "Secant",
+            Self::NewtonRaphson => "Newton-Raphson",
+            Self::Brent => "Brent (Dekker-Brent)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RootBenchmarkRow {
+    pub method: String,
+    pub converged: bool,
+    pub iterations: usize,
+    pub func_evals: usize,
+    pub root_estimate: f64,
+    pub abs_residual_fx: f64,
+    pub abs_error_vs_ref: f64,
+    pub empirical_order_p: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RootBenchmarkReport {
+    pub schema: String,
+    pub preset: String,
+    pub equation_label: String,
+    pub bracket_a: f64,
+    pub bracket_b: f64,
+    pub reference_root: f64,
+    pub tolerance: f64,
+    pub rows: Vec<RootBenchmarkRow>,
+}
+
+impl RootBenchmarkReport {
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "preset,method,converged,iterations,func_evals,root_estimate,abs_residual_fx,abs_error_vs_ref,empirical_order_p\n",
+        );
+        for r in &self.rows {
+            let ord = r
+                .empirical_order_p
+                .map(|p| format!("{p:.4}"))
+                .unwrap_or_else(|| "NA".to_string());
+            out.push_str(&format!(
+                "{},{},{},{},{},{:.15},{:.6e},{:.6e},{}\n",
+                self.preset,
+                r.method,
+                r.converged,
+                r.iterations,
+                r.func_evals,
+                r.root_estimate,
+                r.abs_residual_fx,
+                r.abs_error_vs_ref,
+                ord
+            ));
+        }
+        out
+    }
+}
+
+fn estimate_empirical_order(errors: &[f64]) -> Option<f64> {
+    let valid: Vec<f64> = errors
+        .iter()
+        .copied()
+        .filter(|&e| e.is_finite() && e > 1e-13 && e < 1.0)
+        .collect();
+    if valid.len() < 3 {
+        return None;
+    }
+    let n = valid.len();
+    let e_prev2 = valid[n - 3];
+    let e_prev1 = valid[n - 2];
+    let e_curr = valid[n - 1];
+    let denom = (e_prev1 / e_prev2).abs().ln();
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let num = (e_curr / e_prev1).abs().ln();
+    let p = num / denom;
+    if p.is_finite() && p > 0.2 && p < 4.5 {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Benchmarks Bisection, Secant, Newton-Raphson, and Brent's method on a canonical
+/// nonlinear root-finding preset (`cos`, `cubic`, `exp`, or `kepler`), measuring
+/// iterations, function evaluations, residual `|f(r)|`, and empirical convergence order `p`.
+pub fn benchmark_root_finding(preset: &str, tol: f64) -> Option<RootBenchmarkReport> {
+    let tol = tol.clamp(1e-14, 1e-4);
+    let key = preset.trim().to_ascii_lowercase();
+    let (canonical, label, expr_str, a0, b0) = match key.as_str() {
+        "cos" | "dottie" => ("cos", "cos(x) - x = 0", "cos(x) - x", 0.0_f64, 1.0_f64),
+        "cubic" | "wallis" => ("cubic", "x^3 - 2*x - 5 = 0", "x^3 - 2*x - 5", 2.0_f64, 3.0_f64),
+        "exp" | "transcendental" => ("exp", "exp(x) - 3*x = 0", "exp(x) - 3*x", 0.0_f64, 1.0_f64),
+        "kepler" | "orbit" => (
+            "kepler",
+            "x - 0.5*sin(x) - 1 = 0",
+            "x - 0.5*sin(x) - 1",
+            0.0_f64,
+            3.0_f64,
+        ),
+        _ => return None,
+    };
+
+    let expr = Expr::parse(expr_str).ok()?;
+    let deriv = expr.differentiate("x").simplify();
+    let f = |x: f64| expr.eval_1d("x", x);
+    let df = |x: f64| deriv.eval_1d("x", x);
+
+    // High-precision reference root via 80 bisection steps + 6 Newton polish steps
+    let mut ra = a0;
+    let mut rb = b0;
+    let mut fra = f(ra);
+    for _ in 0..80 {
+        let mid = 0.5 * (ra + rb);
+        let fm = f(mid);
+        if fra * fm <= 0.0 {
+            rb = mid;
+        } else {
+            ra = mid;
+            fra = fm;
+        }
+    }
+    let mut r_ref = 0.5 * (ra + rb);
+    for _ in 0..6 {
+        let d = df(r_ref);
+        if d.abs() > 1e-14 {
+            r_ref -= f(r_ref) / d;
+        }
+    }
+
+    let max_iter = 100usize;
+    let mut rows = Vec::with_capacity(4);
+
+    // 1. Bisection
+    {
+        let mut a = a0;
+        let mut b = b0;
+        let mut fa = f(a);
+        let mut evals = 2usize;
+        let mut iters = 0usize;
+        let mut errs = Vec::new();
+        let mut x = 0.5 * (a + b);
+        let mut converged = false;
+        for k in 1..=max_iter {
+            iters = k;
+            x = 0.5 * (a + b);
+            let fx = f(x);
+            evals += 1;
+            errs.push((x - r_ref).abs());
+            if fx.abs() <= tol || 0.5 * (b - a) <= tol {
+                converged = true;
+                break;
+            }
+            if fa * fx <= 0.0 {
+                b = x;
+            } else {
+                a = x;
+                fa = fx;
+            }
+        }
+        rows.push(RootBenchmarkRow {
+            method: RootMethodKind::Bisection.label().to_string(),
+            converged,
+            iterations: iters,
+            func_evals: evals,
+            root_estimate: x,
+            abs_residual_fx: f(x).abs(),
+            abs_error_vs_ref: (x - r_ref).abs(),
+            empirical_order_p: estimate_empirical_order(&errs),
+        });
+    }
+
+    // 2. Secant
+    {
+        let mut x0 = a0;
+        let mut x1 = b0;
+        let mut f0 = f(x0);
+        let mut f1 = f(x1);
+        let mut evals = 2usize;
+        let mut iters = 0usize;
+        let mut errs = Vec::new();
+        let mut converged = false;
+        for k in 1..=max_iter {
+            iters = k;
+            let denom = f1 - f0;
+            if denom.abs() < 1e-16 {
+                break;
+            }
+            let x2 = x1 - f1 * (x1 - x0) / denom;
+            let f2 = f(x2);
+            evals += 1;
+            errs.push((x2 - r_ref).abs());
+            x0 = x1;
+            f0 = f1;
+            x1 = x2;
+            f1 = f2;
+            if f1.abs() <= tol || (x1 - x0).abs() <= tol {
+                converged = true;
+                break;
+            }
+        }
+        rows.push(RootBenchmarkRow {
+            method: RootMethodKind::Secant.label().to_string(),
+            converged,
+            iterations: iters,
+            func_evals: evals,
+            root_estimate: x1,
+            abs_residual_fx: f(x1).abs(),
+            abs_error_vs_ref: (x1 - r_ref).abs(),
+            empirical_order_p: estimate_empirical_order(&errs),
+        });
+    }
+
+    // 3. Newton-Raphson (using symbolic derivative from Expr::diff)
+    {
+        let mut x = 0.5 * (a0 + b0);
+        let mut evals = 0usize;
+        let mut iters = 0usize;
+        let mut errs = Vec::new();
+        let mut converged = false;
+        for k in 1..=max_iter {
+            iters = k;
+            let fx = f(x);
+            let dfx = df(x);
+            evals += 2;
+            if dfx.abs() < 1e-15 {
+                break;
+            }
+            let x_next = x - fx / dfx;
+            let step = (x_next - x).abs();
+            x = x_next;
+            errs.push((x - r_ref).abs());
+            if f(x).abs() <= tol || step <= tol {
+                converged = true;
+                break;
+            }
+        }
+        rows.push(RootBenchmarkRow {
+            method: RootMethodKind::NewtonRaphson.label().to_string(),
+            converged,
+            iterations: iters,
+            func_evals: evals,
+            root_estimate: x,
+            abs_residual_fx: f(x).abs(),
+            abs_error_vs_ref: (x - r_ref).abs(),
+            empirical_order_p: estimate_empirical_order(&errs),
+        });
+    }
+
+    // 4. Brent's method (inverse quadratic interpolation + secant + bisection safeguard)
+    {
+        let mut a = a0;
+        let mut b = b0;
+        let mut fa = f(a);
+        let mut fb = f(b);
+        let mut evals = 2usize;
+        let mut c = a;
+        let mut fc = fa;
+        let mut d = b - a;
+        let mut e = d;
+        let mut iters = 0usize;
+        let mut errs = Vec::new();
+        let mut converged = false;
+
+        for k in 1..=max_iter {
+            iters = k;
+            if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
+                c = a;
+                fc = fa;
+                d = b - a;
+                e = d;
+            }
+            if fc.abs() < fb.abs() {
+                a = b;
+                b = c;
+                c = a;
+                fa = fb;
+                fb = fc;
+                fc = fa;
+            }
+            let tol1 = 2.0 * f64::EPSILON * b.abs() + 0.5 * tol;
+            let xm = 0.5 * (c - b);
+            errs.push((b - r_ref).abs());
+            if xm.abs() <= tol1 || fb.abs() <= tol {
+                converged = true;
+                break;
+            }
+            if e.abs() >= tol1 && fa.abs() > fb.abs() {
+                let s = fb / fa;
+                let (mut p, mut q) = if (a - c).abs() < 1e-15 {
+                    (2.0 * xm * s, 1.0 - s)
+                } else {
+                    let q1 = fa / fc;
+                    let r1 = fb / fc;
+                    (
+                        s * (2.0 * xm * q1 * (q1 - r1) - (b - a) * (r1 - 1.0)),
+                        (q1 - 1.0) * (r1 - 1.0) * (s - 1.0),
+                    )
+                };
+                if p > 0.0 {
+                    q = -q;
+                }
+                p = p.abs();
+                let cond1 = 2.0 * p < (3.0 * xm * q - (tol1 * q).abs()).min((e * q).abs());
+                if cond1 {
+                    e = d;
+                    d = p / q;
+                } else {
+                    d = xm;
+                    e = d;
+                }
+            } else {
+                d = xm;
+                e = d;
+            }
+            a = b;
+            fa = fb;
+            if d.abs() > tol1 {
+                b += d;
+            } else {
+                b += if xm >= 0.0 { tol1 } else { -tol1 };
+            }
+            fb = f(b);
+            evals += 1;
+        }
+        rows.push(RootBenchmarkRow {
+            method: RootMethodKind::Brent.label().to_string(),
+            converged,
+            iterations: iters,
+            func_evals: evals,
+            root_estimate: b,
+            abs_residual_fx: f(b).abs(),
+            abs_error_vs_ref: (b - r_ref).abs(),
+            empirical_order_p: estimate_empirical_order(&errs),
+        });
+    }
+
+    Some(RootBenchmarkReport {
+        schema: "calclab_root_benchmark_v1".to_string(),
+        preset: canonical.to_string(),
+        equation_label: label.to_string(),
+        bracket_a: a0,
+        bracket_b: b0,
+        reference_root: r_ref,
+        tolerance: tol,
+        rows,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1818,5 +2180,32 @@ mod tests {
         assert!(json.contains("calclab_quadrature_benchmark_v1"));
         let csv = report.to_csv();
         assert!(csv.contains("Gauss-Legendre 8-pt"));
+    }
+
+    #[test]
+    fn root_finding_benchmark_converges_across_all_presets_and_orders_methods() {
+        for preset in ["cos", "cubic", "exp", "kepler"] {
+            let rep = benchmark_root_finding(preset, 1e-12).expect("valid root preset");
+            assert_eq!(rep.schema, "calclab_root_benchmark_v1");
+            assert_eq!(rep.rows.len(), 4);
+            for row in &rep.rows {
+                assert!(row.converged, "method {} did not converge on {preset}", row.method);
+                assert!(
+                    row.abs_error_vs_ref < 1e-10,
+                    "method {} error {:.2e} too large on {preset}",
+                    row.method,
+                    row.abs_error_vs_ref
+                );
+            }
+            let bisect_iters = rep.rows[0].iterations;
+            let newton_iters = rep.rows[2].iterations;
+            let brent_iters = rep.rows[3].iterations;
+            assert!(newton_iters < bisect_iters);
+            assert!(brent_iters < bisect_iters);
+            let csv = rep.to_csv();
+            assert!(csv.contains("Newton-Raphson"));
+            assert!(csv.contains("Brent (Dekker-Brent)"));
+        }
+        assert!(benchmark_root_finding("unknown_preset", 1e-12).is_none());
     }
 }

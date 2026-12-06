@@ -32,11 +32,12 @@ pub use curriculum::{
 };
 pub use domains::ScienceDomain;
 pub use expr::{
-    adaptive_simpson, benchmark_quadrature_convergence, check_numeric_equivalence,
-    check_scalar_equivalence, check_vector2_equivalence, composite_simpson, evaluate_field_2d,
-    gauss_legendre_integrate, parse_vector2, plain_input_to_latex, riemann_sum,
-    taylor_polynomial_at, EvalEnv, Expr, FieldDiagnostics2D, MathFunc, QuadratureBenchmarkReport,
-    QuadratureMethodKind, QuadratureRow, RiemannMethod, RiemannSummary,
+    adaptive_simpson, benchmark_quadrature_convergence, benchmark_root_finding,
+    check_numeric_equivalence, check_scalar_equivalence, check_vector2_equivalence,
+    composite_simpson, evaluate_field_2d, gauss_legendre_integrate, parse_vector2,
+    plain_input_to_latex, riemann_sum, taylor_polynomial_at, EvalEnv, Expr, FieldDiagnostics2D,
+    MathFunc, QuadratureBenchmarkReport, QuadratureMethodKind, QuadratureRow, RiemannMethod,
+    RiemannSummary, RootBenchmarkReport, RootBenchmarkRow, RootMethodKind,
 };
 pub use generator::{
     AnswerFormat, GeneratedProblem, GradeOutcome, OperationKind, ProblemGenerator, SolutionStep,
@@ -63,12 +64,12 @@ pub use ode_pde::{
 };
 pub use prob_stats::{
     binomial_pmf, chi_square_upper_tail_p, compute_bayes_binary, erf_approx, exponential_cdf,
-    exponential_pdf, fit_ols_linear, goodness_of_fit_chi_square, ln_factorial, ln_gamma,
-    normal_cdf, normal_pdf, normal_quantile, poisson_pmf, regularized_gamma_p,
-    regularized_incomplete_beta, run_two_sample_inference, student_t_crit_95,
+    exponential_pdf, f_upper_tail_p, fit_ols_linear, goodness_of_fit_chi_square, ln_factorial,
+    ln_gamma, normal_cdf, normal_pdf, normal_quantile, poisson_pmf, regularized_gamma_p,
+    regularized_incomplete_beta, run_one_way_anova, run_two_sample_inference, student_t_crit_95,
     student_t_critical_two_tailed, student_t_two_tailed_p, student_t_two_tailed_p_real,
     BayesDiagnosticSummary, ChiSquareGoodnessOfFit, DistributionKind, OlsRegressionSummary,
-    TwoSampleInferenceSummary,
+    OneWayAnovaGroupStats, OneWayAnovaSummary, TwoSampleInferenceSummary,
 };
 pub use runs::{
     format_run_scope, score_attempt, LearningRunRecord, RunMode, ScoreDelta,

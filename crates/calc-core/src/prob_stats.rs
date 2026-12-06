@@ -747,6 +747,168 @@ pub fn goodness_of_fit_chi_square(
     })
 }
 
+/// Exact Fisher-Snedecor F-distribution upper-tail probability `P(F_{df1, df2} >= f_stat)`
+/// via the regularized incomplete beta identity `I_{df2 / (df2 + df1 * f)}(df2/2, df1/2)`.
+pub fn f_upper_tail_p(f_stat: f64, df1: f64, df2: f64) -> f64 {
+    if !f_stat.is_finite() || !df1.is_finite() || !df2.is_finite() || df1 <= 0.0 || df2 <= 0.0 {
+        return f64::NAN;
+    }
+    if f_stat <= 0.0 {
+        return 1.0;
+    }
+    let x = df2 / (df2 + df1 * f_stat);
+    regularized_incomplete_beta(x, 0.5 * df2, 0.5 * df1).clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OneWayAnovaGroupStats {
+    pub group_index: usize,
+    pub n: usize,
+    pub mean: f64,
+    pub sd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OneWayAnovaSummary {
+    pub schema: String,
+    pub group_count: usize,
+    pub total_n: usize,
+    pub grand_mean: f64,
+    pub ss_between: f64,
+    pub ss_within: f64,
+    pub ss_total: f64,
+    pub df_between: usize,
+    pub df_within: usize,
+    pub ms_between: f64,
+    pub ms_within: f64,
+    pub f_stat: f64,
+    pub p_value: f64,
+    pub eta_squared: f64,
+    pub omega_squared: f64,
+    pub alpha: f64,
+    pub significant_at_alpha: bool,
+    pub groups: Vec<OneWayAnovaGroupStats>,
+}
+
+impl OneWayAnovaSummary {
+    pub fn to_csv(&self) -> String {
+        format!(
+            "group_count,total_n,grand_mean,ss_between,ss_within,ss_total,df_between,df_within,ms_between,ms_within,f_stat,p_value,eta_squared,omega_squared,alpha,significant_at_alpha\n{},{},{:.8},{:.8},{:.8},{:.8},{},{},{:.8},{:.8},{:.8},{:.8e},{:.8},{:.8},{:.4},{}\n",
+            self.group_count,
+            self.total_n,
+            self.grand_mean,
+            self.ss_between,
+            self.ss_within,
+            self.ss_total,
+            self.df_between,
+            self.df_within,
+            self.ms_between,
+            self.ms_within,
+            self.f_stat,
+            self.p_value,
+            self.eta_squared,
+            self.omega_squared,
+            self.alpha,
+            self.significant_at_alpha,
+        )
+    }
+}
+
+/// Runs an exact One-Way ANOVA across `k >= 2` groups (`total_n > k`), computing
+/// `SS_between`, `SS_within`, `MS_between`, `MS_within`, Fisher `F`, exact `p`-value,
+/// `eta^2`, and unbiased `omega^2`.
+pub fn run_one_way_anova(groups: &[&[f64]], alpha: f64) -> Option<OneWayAnovaSummary> {
+    if groups.len() < 2 || !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+        return None;
+    }
+    let mut cleaned: Vec<Vec<f64>> = Vec::with_capacity(groups.len());
+    let mut total_n = 0usize;
+    let mut grand_sum = 0.0_f64;
+    for g in groups {
+        let vals: Vec<f64> = g.iter().copied().filter(|v| v.is_finite()).collect();
+        if vals.is_empty() {
+            return None;
+        }
+        total_n += vals.len();
+        grand_sum += vals.iter().sum::<f64>();
+        cleaned.push(vals);
+    }
+    let k = cleaned.len();
+    if total_n <= k {
+        return None;
+    }
+    let grand_mean = grand_sum / total_n as f64;
+
+    let mut ss_between = 0.0_f64;
+    let mut ss_within = 0.0_f64;
+    let mut group_stats = Vec::with_capacity(k);
+    for (idx, vals) in cleaned.iter().enumerate() {
+        let n = vals.len();
+        let mean = vals.iter().sum::<f64>() / n as f64;
+        let ss_g: f64 = vals.iter().map(|&x| (x - mean).powi(2)).sum();
+        let sd = if n > 1 {
+            (ss_g / (n - 1) as f64).sqrt()
+        } else {
+            0.0
+        };
+        ss_between += n as f64 * (mean - grand_mean).powi(2);
+        ss_within += ss_g;
+        group_stats.push(OneWayAnovaGroupStats {
+            group_index: idx + 1,
+            n,
+            mean,
+            sd,
+        });
+    }
+
+    let ss_total = ss_between + ss_within;
+    let df_between = k - 1;
+    let df_within = total_n - k;
+    let ms_between = ss_between / df_between as f64;
+    let ms_within = ss_within / df_within as f64;
+
+    let (f_stat, p_value) = if ms_within > 1e-18 {
+        let f = ms_between / ms_within;
+        (f, f_upper_tail_p(f, df_between as f64, df_within as f64))
+    } else if ms_between > 1e-18 {
+        (f64::INFINITY, 0.0)
+    } else {
+        (0.0, 1.0)
+    };
+
+    let eta_squared = if ss_total > 1e-18 {
+        (ss_between / ss_total).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let omega_squared = if ss_total + ms_within > 1e-18 {
+        ((ss_between - df_between as f64 * ms_within) / (ss_total + ms_within)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    Some(OneWayAnovaSummary {
+        schema: "calclab_one_way_anova_v1".to_string(),
+        group_count: k,
+        total_n,
+        grand_mean,
+        ss_between,
+        ss_within,
+        ss_total,
+        df_between,
+        df_within,
+        ms_between,
+        ms_within,
+        f_stat,
+        p_value,
+        eta_squared,
+        omega_squared,
+        alpha,
+        significant_at_alpha: p_value < alpha,
+        groups: group_stats,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,5 +1075,32 @@ mod tests {
 
         // Insufficient sample guard
         assert!(run_two_sample_inference(&[1.0], &[2.0, 3.0], 0.05).is_none());
+    }
+
+    #[test]
+    fn f_distribution_and_one_way_anova_compute_exact_f_p_eta_omega() {
+        // Known check: F(2, 12) = 3.88529 has upper-tail p = 0.05
+        let p_crit = f_upper_tail_p(3.8852938, 2.0, 12.0);
+        assert!((p_crit - 0.05).abs() < 1e-4, "got p={p_crit}");
+        assert!((f_upper_tail_p(0.0, 2.0, 12.0) - 1.0).abs() < 1e-12);
+
+        let g1 = [10.0, 11.0, 12.0, 11.5, 10.5];
+        let g2 = [14.0, 15.0, 14.5, 13.5, 15.5];
+        let g3 = [18.0, 19.0, 18.5, 17.5, 19.5];
+        let res = run_one_way_anova(&[&g1, &g2, &g3], 0.05).expect("valid 3-group ANOVA");
+        assert_eq!(res.group_count, 3);
+        assert_eq!(res.total_n, 15);
+        assert_eq!(res.df_between, 2);
+        assert_eq!(res.df_within, 12);
+        assert!(res.f_stat > 90.0);
+        assert!(res.p_value < 1e-7);
+        assert!(res.eta_squared > 0.90 && res.eta_squared <= 1.0);
+        assert!(res.omega_squared > 0.88 && res.omega_squared < res.eta_squared);
+        assert!(res.significant_at_alpha);
+        assert!(res.to_csv().contains("group_count,total_n,grand_mean"));
+
+        // Guard: fewer than 2 groups or df_within == 0 returns None
+        assert!(run_one_way_anova(&[&g1], 0.05).is_none());
+        assert!(run_one_way_anova(&[&[1.0], &[2.0]], 0.05).is_none());
     }
 }

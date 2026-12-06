@@ -30,10 +30,11 @@ mod ui_roadmap;
 use app::{AppTab, CalcLabApp, NavCommand};
 use calc_core::{
     benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, benchmark_quadrature_convergence,
-    build_curriculum, build_notation_lexicon, check_scalar_equivalence, compute_bayes_binary,
-    evaluate_1d_pde, fit_ols_linear, generate_notation_flash_question, normal_cdf,
-    run_two_sample_inference, score_attempt, solve_planar_system_rk4, Expr, LearningRunRecord,
-    Mat2, PdeInitialProfile, PdeKind, ProblemGenerator, ProfileStore, RunMode, ScienceDomain,
+    benchmark_root_finding, build_curriculum, build_notation_lexicon, check_scalar_equivalence,
+    compute_bayes_binary, evaluate_1d_pde, fit_ols_linear, generate_notation_flash_question,
+    normal_cdf, run_one_way_anova, run_two_sample_inference, score_attempt,
+    solve_planar_system_rk4, Expr, LearningRunRecord, Mat2, PdeInitialProfile, PdeKind,
+    ProblemGenerator, ProfileStore, RunMode, ScienceDomain,
 };
 use chrono::Utc;
 
@@ -304,10 +305,12 @@ fn cli_usage_text() -> String {
                --ode-benchmark                Run Euler vs Midpoint/RK2 vs RK4 step-halving convergence benchmark\n\
                --pde-benchmark                Run 1D Spectral Fourier PDE modal convergence benchmark (M=4..40)\n\
                --quadrature-benchmark         Run Riemann / Composite Simpson / Gauss-Legendre (2/4/8-pt) convergence benchmark\n\
+               --root-benchmark               Run Bisection / Secant / Newton-Raphson / Brent nonlinear root-finding benchmark\n\
                --matrix-diag <a11,a12,a21,a22> Evaluate 2x2 SVD, kappa_2, rho(A) & phase portrait diagnostics\n\
                --two-sample <A;B>             Run Welch two-sample t-test, Hedges' g, 95% CI & power (comma lists separated by ';')\n\
-               --preset <NAME>                Preset for --ode-benchmark (harmonic, damped, lotka, vanderpol), --pde-benchmark (heat, wave, advection), or --quadrature-benchmark (sin, gaussian, poly, runge)\n\
-               --format <table|json|csv>      Output format for benchmarks, --matrix-diag, or --two-sample (default: table)\n\
+               --anova <G1;G2;...>            Run exact One-Way ANOVA (Fisher F, exact p-value, eta^2, omega^2) across k >= 2 groups\n\
+               --preset <NAME>                Preset for --ode-benchmark (harmonic, damped, lotka, vanderpol), --pde-benchmark (heat, wave, advection), --quadrature-benchmark (sin, gaussian, poly, runge), or --root-benchmark (cos, cubic, exp, kepler)\n\
+               --format <table|json|csv>      Output format for benchmarks, --matrix-diag, --two-sample, or --anova (default: table)\n\
                --out <PATH>                   Optional file path to write benchmark or matrix output\n\
                --screenshot <PNG>             Render an offscreen 1600x1000 screenshot to <PNG> and exit\n\
                --screenshot-view <1|2|3>, --view <1|2|3>\n\
@@ -536,6 +539,11 @@ enum CliAction {
         format: String,
         out: Option<String>,
     },
+    RootBenchmark {
+        preset: String,
+        format: String,
+        out: Option<String>,
+    },
     MatrixDiag {
         matrix_csv: String,
         format: String,
@@ -543,6 +551,11 @@ enum CliAction {
     },
     TwoSample {
         samples_spec: String,
+        format: String,
+        out: Option<String>,
+    },
+    OneWayAnova {
+        groups_spec: String,
         format: String,
         out: Option<String>,
     },
@@ -869,6 +882,143 @@ fn run_two_sample_cli(
     Ok(text)
 }
 
+fn run_root_benchmark_cli(
+    preset: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let report = benchmark_root_finding(preset, 1e-12).ok_or_else(|| {
+        format!(
+            "Unknown --root-benchmark preset '{preset}'; expected cos, cubic, exp, or kepler."
+        )
+    })?;
+    let text = match format.trim().to_ascii_lowercase().as_str() {
+        "json" => serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("Failed to serialize root benchmark JSON: {e}"))?,
+        "csv" => report.to_csv(),
+        "table" => {
+            let mut s = format!(
+                "Nonlinear Root-Finding Convergence Benchmark ({}) | Bracket [{:.2}, {:.2}] | Ref r* = {:.12}\n\
+                 {:<22} {:>6} {:>7} {:>18} {:>12} {:>12} {:>8}\n",
+                report.equation_label,
+                report.bracket_a,
+                report.bracket_b,
+                report.reference_root,
+                "Method",
+                "Iters",
+                "Evals",
+                "Root Estimate",
+                "|f(r)|",
+                "|r - r*|",
+                "Order p"
+            );
+            for r in &report.rows {
+                let ord = r
+                    .empirical_order_p
+                    .map(|p| format!("{p:.3}"))
+                    .unwrap_or_else(|| "NA".to_string());
+                s.push_str(&format!(
+                    "{:<22} {:>6} {:>7} {:>18.12} {:>12.3e} {:>12.3e} {:>8}\n",
+                    r.method,
+                    r.iterations,
+                    r.func_evals,
+                    r.root_estimate,
+                    r.abs_residual_fx,
+                    r.abs_error_vs_ref,
+                    ord
+                ));
+            }
+            s
+        }
+        other => {
+            return Err(format!(
+                "Unsupported --root-benchmark format '{other}'; expected table, json, or csv."
+            ))
+        }
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
+fn run_one_way_anova_cli(
+    groups_spec: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let raw_groups: Vec<&str> = groups_spec
+        .split(';')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_groups.len() < 2 {
+        return Err(
+            "Expected at least two semicolon-separated groups '<g1a,g1b,...;g2a,g2b,...>' for --anova."
+                .to_string(),
+        );
+    }
+    let mut parsed_groups: Vec<Vec<f64>> = Vec::with_capacity(raw_groups.len());
+    for (g_idx, raw) in raw_groups.iter().enumerate() {
+        let mut vals = Vec::new();
+        for tok in raw.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            let v = tok.parse::<f64>().map_err(|_| {
+                format!("Invalid numeric value '{tok}' in --anova group {}", g_idx + 1)
+            })?;
+            if !v.is_finite() {
+                return Err(format!("Non-finite value '{tok}' in --anova group {}.", g_idx + 1));
+            }
+            vals.push(v);
+        }
+        if vals.is_empty() {
+            return Err(format!("Group {} in --anova is empty.", g_idx + 1));
+        }
+        parsed_groups.push(vals);
+    }
+    let slices: Vec<&[f64]> = parsed_groups.iter().map(|v| v.as_slice()).collect();
+    let summary = run_one_way_anova(&slices, 0.05)
+        .ok_or_else(|| "Failed to evaluate One-Way ANOVA (require k >= 2 groups and total N > k).".to_string())?;
+    let text = match format.trim().to_ascii_lowercase().as_str() {
+        "json" => serde_json::to_string_pretty(&summary)
+            .map_err(|e| format!("Failed to serialize One-Way ANOVA JSON: {e}"))?,
+        "csv" => summary.to_csv(),
+        "table" => format!(
+            "One-Way ANOVA Audit (k = {}, N = {}, alpha = {:.2})\n\
+             Grand Mean: {:.6}\n\
+             Between Groups: SS = {:.6}, df = {}, MS = {:.6}\n\
+             Within Groups:  SS = {:.6}, df = {}, MS = {:.6}\n\
+             F({}, {}) = {:.6} | Exact p = {:.6e} | Significant = {}\n\
+             Effect Sizes: eta^2 = {:.4} | omega^2 = {:.4}\n",
+            summary.group_count,
+            summary.total_n,
+            summary.alpha,
+            summary.grand_mean,
+            summary.ss_between,
+            summary.df_between,
+            summary.ms_between,
+            summary.ss_within,
+            summary.df_within,
+            summary.ms_within,
+            summary.df_between,
+            summary.df_within,
+            summary.f_stat,
+            summary.p_value,
+            summary.significant_at_alpha,
+            summary.eta_squared,
+            summary.omega_squared,
+        ),
+        other => {
+            return Err(format!(
+                "Unsupported --anova format '{other}'; expected table, json, or csv."
+            ))
+        }
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if args.len() <= 1 {
         return Ok(CliAction::Gui);
@@ -880,8 +1030,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut ode_benchmark = false;
     let mut pde_benchmark = false;
     let mut quadrature_benchmark = false;
+    let mut root_benchmark = false;
     let mut matrix_diag: Option<String> = None;
     let mut two_sample: Option<String> = None;
+    let mut anova: Option<String> = None;
     let mut preset: Option<String> = None;
     let mut format: Option<String> = None;
     let mut out: Option<String> = None;
@@ -934,6 +1086,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 quadrature_benchmark = true;
                 idx += 1;
             }
+            "--root-benchmark" => {
+                if root_benchmark {
+                    return Err("Duplicate option '--root-benchmark'.".to_string());
+                }
+                root_benchmark = true;
+                idx += 1;
+            }
             "--matrix-diag" => {
                 if matrix_diag.is_some() {
                     return Err("Duplicate option '--matrix-diag'.".to_string());
@@ -952,6 +1111,16 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     return Err("Missing '<a1,a2,...;b1,b2,...>' after '--two-sample'.".to_string());
                 };
                 two_sample = Some(raw.to_string());
+                idx += 2;
+            }
+            "--anova" => {
+                if anova.is_some() {
+                    return Err("Duplicate option '--anova'.".to_string());
+                }
+                let Some(raw) = args.get(idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    return Err("Missing '<g1a,g1b,...;g2a,g2b,...>' after '--anova'.".to_string());
+                };
+                anova = Some(raw.to_string());
                 idx += 2;
             }
             "--preset" => {
@@ -1133,9 +1302,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
 
     if let Some(samples_spec) = two_sample {
-        if preset.is_some() || screenshot_path.is_some() || view.is_some() {
+        if root_benchmark || anova.is_some() || preset.is_some() || screenshot_path.is_some() || view.is_some() {
             return Err(
-                "Option '--two-sample' cannot be combined with preset or screenshot options.".to_string(),
+                "Option '--two-sample' cannot be combined with preset, benchmark, anova, or screenshot options.".to_string(),
             );
         }
         return Ok(CliAction::TwoSample {
@@ -1145,8 +1314,34 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         });
     }
 
+    if root_benchmark {
+        if anova.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--root-benchmark' cannot be combined with anova or screenshot options.".to_string(),
+            );
+        }
+        return Ok(CliAction::RootBenchmark {
+            preset: preset.unwrap_or_else(|| "cos".to_string()),
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
+    if let Some(groups_spec) = anova {
+        if preset.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--anova' cannot be combined with preset or screenshot options.".to_string(),
+            );
+        }
+        return Ok(CliAction::OneWayAnova {
+            groups_spec,
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
     if preset.is_some() || format.is_some() || out.is_some() {
-        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark', '--pde-benchmark', '--quadrature-benchmark', '--matrix-diag', or '--two-sample'.".to_string());
+        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark', '--pde-benchmark', '--quadrature-benchmark', '--root-benchmark', '--matrix-diag', '--two-sample', or '--anova'.".to_string());
     }
 
     match (screenshot_path, view) {
@@ -1292,6 +1487,46 @@ fn main() -> eframe::Result<()> {
                 }
                 Err(err) => {
                     eprintln!("[CalcLab Two-Sample Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::RootBenchmark {
+            preset,
+            format,
+            out,
+        } => {
+            match run_root_benchmark_cli(&preset, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote root-finding convergence benchmark ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab Root Benchmark Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::OneWayAnova {
+            groups_spec,
+            format,
+            out,
+        } => {
+            match run_one_way_anova_cli(&groups_spec, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote One-Way ANOVA audit ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab ANOVA Error] {err}");
                     std::process::exit(1);
                 }
             }
@@ -1537,5 +1772,27 @@ mod tests {
             .expect("table two-sample");
         assert!(tbl.contains("Two-Sample Welch's t-Test"));
         assert!(run_two_sample_cli("1.0,2.0", "table", None).is_err());
+    }
+
+    #[test]
+    fn cli_root_benchmark_and_anova_run_table_json_and_csv() {
+        let r_json = run_root_benchmark_cli("kepler", "json", None).expect("json root");
+        assert!(r_json.contains("\"calclab_root_benchmark_v1\""));
+        let r_csv = run_root_benchmark_cli("cos", "csv", None).expect("csv root");
+        assert!(r_csv.contains("Brent (Dekker-Brent)"));
+        let r_tbl = run_root_benchmark_cli("cubic", "table", None).expect("table root");
+        assert!(r_tbl.contains("Nonlinear Root-Finding Convergence Benchmark"));
+        assert!(run_root_benchmark_cli("bad_preset", "table", None).is_err());
+
+        let a_json =
+            run_one_way_anova_cli("10,11,12;14,15,16;18,19,20", "json", None).expect("json anova");
+        assert!(a_json.contains("\"calclab_one_way_anova_v1\""));
+        let a_csv =
+            run_one_way_anova_cli("10,11,12;14,15,16;18,19,20", "csv", None).expect("csv anova");
+        assert!(a_csv.contains("eta_squared,omega_squared"));
+        let a_tbl =
+            run_one_way_anova_cli("10,11,12;14,15,16;18,19,20", "table", None).expect("table anova");
+        assert!(a_tbl.contains("One-Way ANOVA Audit"));
+        assert!(run_one_way_anova_cli("10,11,12", "table", None).is_err());
     }
 }

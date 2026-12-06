@@ -55,8 +55,10 @@ cargo run --release -p calc-app
 | `--ode-benchmark` | Run Euler vs. Midpoint (RK2) vs. RK4 step-halving convergence benchmark (`--preset <harmonic\|damped\|lotka\|vanderpol>`, `--format <table\|json\|csv>`, `--out <PATH>`) |
 | `--pde-benchmark` | Run 1D Spectral Fourier-Galerkin PDE modal convergence benchmark across `M = 4..40` (`--preset <heat\|wave\|advection>`, `--format <table\|json\|csv>`, `--out <PATH>`) |
 | `--quadrature-benchmark` | Run Left/Midpoint/Trapezoid/Composite Simpson & Gauss-Legendre (`2`/`4`/`8`-pt) quadrature convergence benchmark (`--preset <sin\|gaussian\|poly\|runge>`, `--format <table\|json\|csv>`, `--out <PATH>`) |
+| `--root-benchmark` | Run Bisection, Secant, Newton-Raphson & Brent nonlinear root-finding convergence benchmark with empirical order $p$ (`--preset <cos\|cubic\|exp\|kepler>`, `--format <table\|json\|csv>`, `--out <PATH>`) |
 | `--matrix-diag <a11,a12,a21,a22>` | Evaluate $2 \times 2$ direct SVD, Frobenius norm, spectral radius $\rho(A)$, condition number $\kappa_2(A)$, and phase-portrait classification (`--format <table\|json>`, `--out <PATH>`) |
 | `--two-sample <A;B>` | Run two-sample Welch's $t$-test, Welch–Satterthwaite fractional $\text{df}$, exact 95% CI, Cohen's $d$, Hedges' $g$, and achieved power (`--format <table\|json\|csv>`, `--out <PATH>`) |
+| `--anova <G1;G2;...>` | Run exact One-Way ANOVA across $k \ge 2$ groups: $\text{SS}/\text{MS}$, Fisher–Snedecor $F$, exact $p$-value via $I_x(a,b)$, $\eta^2$, and unbiased $\omega^2$ (`--format <table\|json\|csv>`, `--out <PATH>`) |
 | `--screenshot <PNG>` | Render a `1600x1000` offscreen RGBA PNG via `wgpu` and exit |
 | `--screenshot-view <1\|2\|3>`, `--view <1\|2\|3>` | Select offscreen view for `--screenshot`: `1` = Practice Walkthrough, `2` = ODE Phase Lab, `3` = Notation Studio |
 
@@ -77,7 +79,7 @@ cargo run --release -p calc-app
 
 ## Validation Metrics
 
-Verified deterministically by `cargo test --workspace --release` (`59 passed; 0 failed`: `calc-core` `27` unit + `4` validation, `calc-app` `28` unit) and logged in [`validation/calc_lab_validation_summary.json`](validation/calc_lab_validation_summary.json) & [`validation/rk4_convergence_table.csv`](validation/rk4_convergence_table.csv):
+Verified deterministically by `cargo test --workspace --release` (`62 passed; 0 failed`: `calc-core` `29` unit + `4` validation, `calc-app` `29` unit) and logged in [`validation/calc_lab_validation_summary.json`](validation/calc_lab_validation_summary.json) & [`validation/rk4_convergence_table.csv`](validation/rk4_convergence_table.csv):
 
 | Verification Suite | Key Measured Metric | Value |
 | :--- | :--- | :--- |
