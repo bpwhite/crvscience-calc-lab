@@ -282,6 +282,278 @@ pub fn det3(m: [[f64; 3]; 3]) -> f64 {
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Mat3 {
+    pub rows: [[f64; 3]; 3],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Mat3Diagnostics {
+    pub schema: String,
+    pub trace: f64,
+    pub det: f64,
+    pub rank: usize,
+    pub frobenius_norm: f64,
+    pub singular_values: [f64; 3],
+    pub condition_number_2: f64,
+    pub is_symmetric: bool,
+    pub symmetric_eigenvalues: Option<[f64; 3]>,
+    pub symmetric_eigenvectors: Option<[[f64; 3]; 3]>,
+    pub definiteness: &'static str,
+    pub inverse: Option<Mat3>,
+}
+
+impl Mat3 {
+    pub const fn new(rows: [[f64; 3]; 3]) -> Self {
+        Self { rows }
+    }
+
+    pub const fn identity() -> Self {
+        Self {
+            rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+    }
+
+    pub fn trace(&self) -> f64 {
+        self.rows[0][0] + self.rows[1][1] + self.rows[2][2]
+    }
+
+    pub fn det(&self) -> f64 {
+        det3(self.rows)
+    }
+
+    pub fn transpose(&self) -> Self {
+        let m = self.rows;
+        Self::new([
+            [m[0][0], m[1][0], m[2][0]],
+            [m[0][1], m[1][1], m[2][1]],
+            [m[0][2], m[1][2], m[2][2]],
+        ])
+    }
+
+    pub fn apply(&self, v: [f64; 3]) -> [f64; 3] {
+        let mut out = [0.0_f64; 3];
+        for r in 0..3 {
+            out[r] = self.rows[r][0] * v[0] + self.rows[r][1] * v[1] + self.rows[r][2] * v[2];
+        }
+        out
+    }
+
+    pub fn mul(&self, rhs: &Self) -> Self {
+        let mut out = [[0.0_f64; 3]; 3];
+        for r in 0..3 {
+            for c in 0..3 {
+                out[r][c] = self.rows[r][0] * rhs.rows[0][c]
+                    + self.rows[r][1] * rhs.rows[1][c]
+                    + self.rows[r][2] * rhs.rows[2][c];
+            }
+        }
+        Self::new(out)
+    }
+
+    pub fn frobenius_norm(&self) -> f64 {
+        let mut s = 0.0_f64;
+        for row in &self.rows {
+            for &v in row {
+                s += v * v;
+            }
+        }
+        s.sqrt()
+    }
+
+    pub fn is_symmetric(&self) -> bool {
+        let scale = self.frobenius_norm().max(1.0);
+        let tol = 1e-10 * scale;
+        (self.rows[0][1] - self.rows[1][0]).abs() <= tol
+            && (self.rows[0][2] - self.rows[2][0]).abs() <= tol
+            && (self.rows[1][2] - self.rows[2][1]).abs() <= tol
+    }
+
+    pub fn inverse(&self) -> Option<Self> {
+        let d = self.det();
+        let sv = self.singular_values();
+        if !d.is_finite() || d == 0.0 || sv[0] == 0.0 || sv[2] <= 1e-11 * sv[0] {
+            return None;
+        }
+        let m = self.rows;
+        let inv_d = 1.0 / d;
+        let c00 = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_d;
+        let c01 = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]) * inv_d;
+        let c02 = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_d;
+
+        let c10 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]) * inv_d;
+        let c11 = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_d;
+        let c12 = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]) * inv_d;
+
+        let c20 = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_d;
+        let c21 = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]) * inv_d;
+        let c22 = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_d;
+
+        Some(Self::new([[c00, c01, c02], [c10, c11, c12], [c20, c21, c22]]))
+    }
+
+    /// Cyclic Jacobi eigensolver for a 3x3 real symmetric matrix, returning eigenvalues sorted
+    /// descending and corresponding unit eigenvectors as rows `[v0, v1, v2]`.
+    fn jacobi_symmetric_eigen_raw(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+        let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for _ in 0..48 {
+            let pairs = [(0usize, 1usize), (0, 2), (1, 2)];
+            let mut max_off = 0.0_f64;
+            for &(p, q) in &pairs {
+                let apq = a[p][q];
+                max_off = max_off.max(apq.abs());
+                if apq.abs() <= 1e-15 {
+                    continue;
+                }
+                let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+
+                let app = a[p][p];
+                let aqq = a[q][q];
+                a[p][p] = app - t * apq;
+                a[q][q] = aqq + t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+
+                for r in 0..3 {
+                    if r != p && r != q {
+                        let arp = a[r][p];
+                        let arq = a[r][q];
+                        a[r][p] = c * arp - s * arq;
+                        a[p][r] = a[r][p];
+                        a[r][q] = s * arp + c * arq;
+                        a[q][r] = a[r][q];
+                    }
+                }
+                for vr in &mut v {
+                    let vrp = vr[p];
+                    let vrq = vr[q];
+                    vr[p] = c * vrp - s * vrq;
+                    vr[q] = s * vrp + c * vrq;
+                }
+            }
+            if max_off <= 1e-14 {
+                break;
+            }
+        }
+
+        let mut pairs = [
+            (a[0][0], [v[0][0], v[1][0], v[2][0]]),
+            (a[1][1], [v[0][1], v[1][1], v[2][1]]),
+            (a[2][2], [v[0][2], v[1][2], v[2][2]]),
+        ];
+        pairs.sort_by(|x, y| y.0.total_cmp(&x.0));
+        (
+            [pairs[0].0, pairs[1].0, pairs[2].0],
+            [pairs[0].1, pairs[1].1, pairs[2].1],
+        )
+    }
+
+    pub fn singular_values(&self) -> [f64; 3] {
+        let mut scale = 0.0_f64;
+        for row in &self.rows {
+            for &v in row {
+                if !v.is_finite() {
+                    return [0.0, 0.0, 0.0];
+                }
+                scale = scale.max(v.abs());
+            }
+        }
+        if scale == 0.0 {
+            return [0.0, 0.0, 0.0];
+        }
+        let mut b = [[0.0_f64; 3]; 3];
+        for r in 0..3 {
+            for c in 0..3 {
+                b[r][c] = self.rows[r][c] / scale;
+            }
+        }
+        let mut btb = [[0.0_f64; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                btb[i][j] = b[0][i] * b[0][j] + b[1][i] * b[1][j] + b[2][i] * b[2][j];
+            }
+        }
+        let (eigs, _) = Self::jacobi_symmetric_eigen_raw(btb);
+        [
+            eigs[0].max(0.0).sqrt() * scale,
+            eigs[1].max(0.0).sqrt() * scale,
+            eigs[2].max(0.0).sqrt() * scale,
+        ]
+    }
+
+    pub fn rank(&self) -> usize {
+        let sv = self.singular_values();
+        if !sv[0].is_finite() || sv[0] == 0.0 {
+            return 0;
+        }
+        let tol = 1e-10 * sv[0];
+        sv.iter().filter(|&&s| s > tol).count()
+    }
+
+    pub fn diagnostics(&self) -> Mat3Diagnostics {
+        let tr = self.trace();
+        let det = self.det();
+        let frob = self.frobenius_norm();
+        let sv = self.singular_values();
+        let rank = self.rank();
+        let condition_number_2 = if sv[0] > 0.0 && sv[2] > 1e-11 * sv[0] {
+            sv[0] / sv[2]
+        } else {
+            f64::INFINITY
+        };
+        let is_sym = self.is_symmetric();
+        let (symmetric_eigenvalues, symmetric_eigenvectors, definiteness) = if is_sym {
+            let mut sym = self.rows;
+            sym[0][1] = 0.5 * (sym[0][1] + sym[1][0]);
+            sym[1][0] = sym[0][1];
+            sym[0][2] = 0.5 * (sym[0][2] + sym[2][0]);
+            sym[2][0] = sym[0][2];
+            sym[1][2] = 0.5 * (sym[1][2] + sym[2][1]);
+            sym[2][1] = sym[1][2];
+            let (eigs, vecs) = Self::jacobi_symmetric_eigen_raw(sym);
+            let tol = 1e-10 * frob.max(1.0);
+            let def = if eigs[2] > tol {
+                "Symmetric Positive Definite (SPD)"
+            } else if eigs[2] >= -tol && eigs[0] > tol {
+                "Symmetric Positive Semidefinite (PSD)"
+            } else if eigs[0] < -tol {
+                "Symmetric Negative Definite (SND)"
+            } else if eigs[0] <= tol && eigs[2] < -tol {
+                "Symmetric Negative Semidefinite (NSD)"
+            } else if eigs[0].abs() <= tol && eigs[2].abs() <= tol {
+                "Zero Matrix"
+            } else {
+                "Symmetric Indefinite"
+            };
+            (Some(eigs), Some(vecs), def)
+        } else {
+            (None, None, "Non-Symmetric")
+        };
+
+        Mat3Diagnostics {
+            schema: "calclab_mat3_diagnostics_v1".to_string(),
+            trace: tr,
+            det,
+            rank,
+            frobenius_norm: frob,
+            singular_values: sv,
+            condition_number_2,
+            is_symmetric: is_sym,
+            symmetric_eigenvalues,
+            symmetric_eigenvectors,
+            definiteness,
+            inverse: self.inverse(),
+        }
+    }
+}
+
 pub fn orthogonal_projection_2d(target: [f64; 2], onto: [f64; 2]) -> ([f64; 2], f64) {
     let denom = onto[0] * onto[0] + onto[1] * onto[1];
     if denom < 1e-12 {
@@ -381,5 +653,44 @@ mod tests {
         assert!((d_rot.condition_number_2 - 1.0).abs() < 1e-12);
         assert!((d_rot.spectral_radius - 1.0).abs() < 1e-12);
         assert!((d_rot.frobenius_norm - std::f64::consts::SQRT_2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mat3_jacobi_eigen_inverse_and_rank_diagnostics() {
+        // Symmetric positive definite 3x3 matrix
+        let a = Mat3::new([[4.0, 1.0, 1.0], [1.0, 3.0, 0.0], [1.0, 0.0, 2.0]]);
+        let d = a.diagnostics();
+        assert!(d.is_symmetric);
+        assert_eq!(d.rank, 3);
+        assert_eq!(d.definiteness, "Symmetric Positive Definite (SPD)");
+        assert!((d.trace - 9.0).abs() < 1e-12);
+        assert!((d.det - 19.0).abs() < 1e-12);
+
+        let inv = d.inverse.expect("SPD matrix is invertible");
+        let prod = a.mul(&inv);
+        let id = Mat3::identity();
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!((prod.rows[r][c] - id.rows[r][c]).abs() < 1e-12);
+            }
+        }
+
+        let eigs = d.symmetric_eigenvalues.expect("symmetric eigenvalues");
+        let vecs = d.symmetric_eigenvectors.expect("symmetric eigenvectors");
+        assert!((eigs[0] + eigs[1] + eigs[2] - d.trace).abs() < 1e-11);
+        assert!((eigs[0] * eigs[1] * eigs[2] - d.det).abs() < 1e-10);
+        for k in 0..3 {
+            let av = a.apply(vecs[k]);
+            for j in 0..3 {
+                assert!((av[j] - eigs[k] * vecs[k][j]).abs() < 1e-10);
+            }
+        }
+
+        // Rank-2 singular matrix
+        let sing = Mat3::new([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 1.0, 1.0]]);
+        let ds = sing.diagnostics();
+        assert_eq!(ds.rank, 2);
+        assert!(ds.inverse.is_none());
+        assert!(ds.condition_number_2.is_infinite());
     }
 }

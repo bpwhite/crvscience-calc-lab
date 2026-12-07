@@ -909,6 +909,238 @@ pub fn run_one_way_anova(groups: &[&[f64]], alpha: f64) -> Option<OneWayAnovaSum
     })
 }
 
+/// Computes 1-based midranks (average ranks for ties) and the tie-correction cubic sum
+/// `sum(t_k^3 - t_k)` plus count of tied groups.
+fn compute_midranks(values: &[f64]) -> (Vec<f64>, f64, usize) {
+    let n = values.len();
+    let mut indexed: Vec<(usize, f64)> = values.iter().copied().enumerate().collect();
+    indexed.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut ranks = vec![0.0_f64; n];
+    let mut tie_sum = 0.0_f64;
+    let mut tie_groups = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let mut j = i + 1;
+        while j < n && (indexed[j].1 - indexed[i].1).abs() <= 1e-12 {
+            j += 1;
+        }
+        let count = j - i;
+        let avg_rank = 0.5 * ((i + 1) as f64 + j as f64);
+        for item in &indexed[i..j] {
+            ranks[item.0] = avg_rank;
+        }
+        if count > 1 {
+            let t = count as f64;
+            tie_sum += t * t * t - t;
+            tie_groups += 1;
+        }
+        i = j;
+    }
+    (ranks, tie_sum, tie_groups)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MannWhitneyUSummary {
+    pub schema: String,
+    pub n_a: usize,
+    pub n_b: usize,
+    pub rank_sum_a: f64,
+    pub rank_sum_b: f64,
+    pub u_a: f64,
+    pub u_b: f64,
+    pub u_min: f64,
+    pub tie_groups: usize,
+    pub z_stat: f64,
+    pub p_value_two_tailed: f64,
+    pub rank_biserial_r: f64,
+    pub cliff_delta: f64,
+    pub alpha: f64,
+    pub significant_at_alpha: bool,
+}
+
+impl MannWhitneyUSummary {
+    pub fn to_csv(&self) -> String {
+        format!(
+            "n_a,n_b,rank_sum_a,rank_sum_b,u_a,u_b,u_min,tie_groups,z_stat,p_value_two_tailed,rank_biserial_r,cliff_delta,alpha,significant_at_alpha\n{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.6},{:.8e},{:.6},{:.6},{:.4},{}\n",
+            self.n_a,
+            self.n_b,
+            self.rank_sum_a,
+            self.rank_sum_b,
+            self.u_a,
+            self.u_b,
+            self.u_min,
+            self.tie_groups,
+            self.z_stat,
+            self.p_value_two_tailed,
+            self.rank_biserial_r,
+            self.cliff_delta,
+            self.alpha,
+            self.significant_at_alpha,
+        )
+    }
+}
+
+/// Non-parametric two-sample Mann-Whitney U (Wilcoxon rank-sum) test with exact midrank tie
+/// correction, continuity-corrected normal approximation `z`, two-tailed `p`-value, and
+/// rank-biserial correlation / Cliff's `delta`.
+pub fn run_mann_whitney_u(
+    sample_a: &[f64],
+    sample_b: &[f64],
+    alpha: f64,
+) -> Option<MannWhitneyUSummary> {
+    if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+        return None;
+    }
+    let a: Vec<f64> = sample_a.iter().copied().filter(|v| v.is_finite()).collect();
+    let b: Vec<f64> = sample_b.iter().copied().filter(|v| v.is_finite()).collect();
+    let n_a = a.len();
+    let n_b = b.len();
+    if n_a < 2 || n_b < 2 {
+        return None;
+    }
+
+    let mut pooled = Vec::with_capacity(n_a + n_b);
+    pooled.extend_from_slice(&a);
+    pooled.extend_from_slice(&b);
+    let (ranks, tie_sum, tie_groups) = compute_midranks(&pooled);
+
+    let rank_sum_a: f64 = ranks[..n_a].iter().sum();
+    let rank_sum_b: f64 = ranks[n_a..].iter().sum();
+    let nf_a = n_a as f64;
+    let nf_b = n_b as f64;
+    let n_tot = (n_a + n_b) as f64;
+
+    let u_a = (rank_sum_a - 0.5 * nf_a * (nf_a + 1.0)).max(0.0);
+    let u_b = (nf_a * nf_b - u_a).max(0.0);
+    let u_min = u_a.min(u_b);
+
+    let mean_u = 0.5 * nf_a * nf_b;
+    let tie_term = if n_tot > 1.0 {
+        tie_sum / (n_tot * (n_tot - 1.0))
+    } else {
+        0.0
+    };
+    let var_u = (nf_a * nf_b / 12.0) * ((n_tot + 1.0) - tie_term).max(0.0);
+    let (z_stat, p_value_two_tailed) = if var_u > 1e-18 {
+        let diff = (u_a - mean_u).abs();
+        let z_mag = (diff - 0.5).max(0.0) / var_u.sqrt();
+        if z_mag <= 1e-15 {
+            (0.0, 1.0)
+        } else {
+            let z = z_mag * (u_a - mean_u).signum();
+            let p = (2.0 * (1.0 - normal_cdf(z_mag, 0.0, 1.0))).clamp(0.0, 1.0);
+            (z, p)
+        }
+    } else {
+        (0.0, 1.0)
+    };
+
+    let rank_biserial_r = ((2.0 * u_a) / (nf_a * nf_b) - 1.0).clamp(-1.0, 1.0);
+    let cliff_delta = rank_biserial_r;
+
+    Some(MannWhitneyUSummary {
+        schema: "calclab_mann_whitney_u_v1".to_string(),
+        n_a,
+        n_b,
+        rank_sum_a,
+        rank_sum_b,
+        u_a,
+        u_b,
+        u_min,
+        tie_groups,
+        z_stat,
+        p_value_two_tailed,
+        rank_biserial_r,
+        cliff_delta,
+        alpha,
+        significant_at_alpha: p_value_two_tailed < alpha,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpearmanRankSummary {
+    pub schema: String,
+    pub n: usize,
+    pub rho: f64,
+    pub t_stat: f64,
+    pub df: usize,
+    pub p_value_two_tailed: f64,
+    pub tie_groups_x: usize,
+    pub tie_groups_y: usize,
+}
+
+impl SpearmanRankSummary {
+    pub fn to_csv(&self) -> String {
+        format!(
+            "n,rho,t_stat,df,p_value_two_tailed,tie_groups_x,tie_groups_y\n{},{:.8},{:.6},{},{:.8e},{},{}\n",
+            self.n,
+            self.rho,
+            self.t_stat,
+            self.df,
+            self.p_value_two_tailed,
+            self.tie_groups_x,
+            self.tie_groups_y,
+        )
+    }
+}
+
+/// Tie-adjusted Spearman rank correlation `rho` with Student-t two-tailed `p`-value (`df = n - 2`).
+pub fn compute_spearman_rank_correlation(x: &[f64], y: &[f64]) -> Option<SpearmanRankSummary> {
+    if x.len() != y.len() || x.len() < 3 {
+        return None;
+    }
+    let mut xs = Vec::with_capacity(x.len());
+    let mut ys = Vec::with_capacity(y.len());
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        if xi.is_finite() && yi.is_finite() {
+            xs.push(xi);
+            ys.push(yi);
+        }
+    }
+    let n = xs.len();
+    if n < 3 {
+        return None;
+    }
+    let (rx, _, tie_groups_x) = compute_midranks(&xs);
+    let (ry, _, tie_groups_y) = compute_midranks(&ys);
+
+    let mean_rx = rx.iter().sum::<f64>() / n as f64;
+    let mean_ry = ry.iter().sum::<f64>() / n as f64;
+    let mut sxy = 0.0_f64;
+    let mut sxx = 0.0_f64;
+    let mut syy = 0.0_f64;
+    for i in 0..n {
+        let dx = rx[i] - mean_rx;
+        let dy = ry[i] - mean_ry;
+        sxy += dx * dy;
+        sxx += dx * dx;
+        syy += dy * dy;
+    }
+    if sxx <= 1e-18 || syy <= 1e-18 {
+        return None;
+    }
+    let rho = (sxy / (sxx * syy).sqrt()).clamp(-1.0, 1.0);
+    let df = n - 2;
+    let (t_stat, p_value_two_tailed) = if (1.0 - rho * rho) <= 1e-15 {
+        (rho.signum() * 1e12, 0.0)
+    } else {
+        let t = rho * ((df as f64) / (1.0 - rho * rho)).sqrt();
+        let p = student_t_two_tailed_p_real(t, df as f64);
+        (t, p)
+    };
+
+    Some(SpearmanRankSummary {
+        schema: "calclab_spearman_rank_v1".to_string(),
+        n,
+        rho,
+        t_stat,
+        df,
+        p_value_two_tailed,
+        tie_groups_x,
+        tie_groups_y,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1102,5 +1334,38 @@ mod tests {
         // Guard: fewer than 2 groups or df_within == 0 returns None
         assert!(run_one_way_anova(&[&g1], 0.05).is_none());
         assert!(run_one_way_anova(&[&[1.0], &[2.0]], 0.05).is_none());
+    }
+
+    #[test]
+    fn mann_whitney_u_and_spearman_rank_handle_separation_and_ties() {
+        let a = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
+        let b = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mw = run_mann_whitney_u(&a, &b, 0.05).expect("valid Mann-Whitney U");
+        assert_eq!(mw.u_min, 0.0);
+        assert!((mw.u_a - 36.0).abs() < 1e-12);
+        assert!((mw.cliff_delta - 1.0).abs() < 1e-12);
+        assert!(mw.p_value_two_tailed < 0.01);
+        assert!(mw.significant_at_alpha);
+        assert!(mw.to_csv().contains("u_min,tie_groups,z_stat"));
+
+        // Identical groups with ties -> p = 1.0, cliff_delta = 0.0
+        let tied = run_mann_whitney_u(&[5.0, 5.0, 7.0, 7.0], &[5.0, 5.0, 7.0, 7.0], 0.05)
+            .expect("tied Mann-Whitney U");
+        assert_eq!(tied.tie_groups, 2);
+        assert!(tied.cliff_delta.abs() < 1e-12);
+        assert!((tied.p_value_two_tailed - 1.0).abs() < 1e-12);
+
+        // Monotonic nonlinear y = x^3 -> Spearman rho = 1.0
+        let xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let ys = [1.0, 8.0, 27.0, 64.0, 125.0, 216.0];
+        let sp = compute_spearman_rank_correlation(&xs, &ys).expect("monotone Spearman");
+        assert!((sp.rho - 1.0).abs() < 1e-12);
+        assert!(sp.p_value_two_tailed < 1e-6);
+        assert!(sp.to_csv().contains("n,rho,t_stat,df"));
+
+        // Reversed -> Spearman rho = -1.0
+        let yr = [216.0, 125.0, 64.0, 27.0, 8.0, 1.0];
+        let spr = compute_spearman_rank_correlation(&xs, &yr).expect("reversed Spearman");
+        assert!((spr.rho + 1.0).abs() < 1e-12);
     }
 }

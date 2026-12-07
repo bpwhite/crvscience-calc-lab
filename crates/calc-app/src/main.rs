@@ -31,10 +31,10 @@ use app::{AppTab, CalcLabApp, NavCommand};
 use calc_core::{
     benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, benchmark_quadrature_convergence,
     benchmark_root_finding, build_curriculum, build_notation_lexicon, check_scalar_equivalence,
-    compute_bayes_binary, evaluate_1d_pde, fit_ols_linear, generate_notation_flash_question,
-    normal_cdf, run_one_way_anova, run_two_sample_inference, score_attempt,
-    solve_planar_system_rk4, Expr, LearningRunRecord, Mat2, PdeInitialProfile, PdeKind,
-    ProblemGenerator, ProfileStore, RunMode, ScienceDomain,
+    compute_bayes_binary, compute_spearman_rank_correlation, evaluate_1d_pde, fit_ols_linear,
+    generate_notation_flash_question, normal_cdf, run_mann_whitney_u, run_one_way_anova,
+    run_two_sample_inference, score_attempt, solve_planar_system_rk4, Expr, LearningRunRecord,
+    Mat2, Mat3, PdeInitialProfile, PdeKind, ProblemGenerator, ProfileStore, RunMode, ScienceDomain,
 };
 use chrono::Utc;
 
@@ -307,10 +307,13 @@ fn cli_usage_text() -> String {
                --quadrature-benchmark         Run Riemann / Composite Simpson / Gauss-Legendre (2/4/8-pt) convergence benchmark\n\
                --root-benchmark               Run Bisection / Secant / Newton-Raphson / Brent nonlinear root-finding benchmark\n\
                --matrix-diag <a11,a12,a21,a22> Evaluate 2x2 SVD, kappa_2, rho(A) & phase portrait diagnostics\n\
+               --matrix3-diag <9 vals>        Evaluate 3x3 SVD, inverse, rank & Jacobi symmetric eigen-spectrum\n\
                --two-sample <A;B>             Run Welch two-sample t-test, Hedges' g, 95% CI & power (comma lists separated by ';')\n\
+               --mann-whitney <A;B>           Run non-parametric Mann-Whitney U test with tie correction & Cliff's delta\n\
+               --spearman <X;Y>               Compute tie-adjusted Spearman rank correlation rho & exact Student-t p-value\n\
                --anova <G1;G2;...>            Run exact One-Way ANOVA (Fisher F, exact p-value, eta^2, omega^2) across k >= 2 groups\n\
                --preset <NAME>                Preset for --ode-benchmark (harmonic, damped, lotka, vanderpol), --pde-benchmark (heat, wave, advection), --quadrature-benchmark (sin, gaussian, poly, runge), or --root-benchmark (cos, cubic, exp, kepler)\n\
-               --format <table|json|csv>      Output format for benchmarks, --matrix-diag, --two-sample, or --anova (default: table)\n\
+               --format <table|json|csv>      Output format for benchmarks, matrix diagnostics & statistical tests (default: table)\n\
                --out <PATH>                   Optional file path to write benchmark or matrix output\n\
                --screenshot <PNG>             Render an offscreen 1600x1000 screenshot to <PNG> and exit\n\
                --screenshot-view <1|2|3>, --view <1|2|3>\n\
@@ -549,7 +552,22 @@ enum CliAction {
         format: String,
         out: Option<String>,
     },
+    Matrix3Diag {
+        matrix_csv: String,
+        format: String,
+        out: Option<String>,
+    },
     TwoSample {
+        samples_spec: String,
+        format: String,
+        out: Option<String>,
+    },
+    MannWhitney {
+        samples_spec: String,
+        format: String,
+        out: Option<String>,
+    },
+    Spearman {
         samples_spec: String,
         format: String,
         out: Option<String>,
@@ -1019,6 +1037,180 @@ fn run_one_way_anova_cli(
     Ok(text)
 }
 
+fn run_matrix3_diag_cli(
+    matrix_csv: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let parts: Vec<&str> = matrix_csv
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 9 {
+        return Err(format!(
+            "Expected 9 comma-separated row-major entries for --matrix3-diag, got '{}'.",
+            matrix_csv
+        ));
+    }
+    let mut vals = [0.0_f64; 9];
+    for (i, p) in parts.iter().enumerate() {
+        let v = p
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid matrix entry '{p}' in --matrix3-diag."))?;
+        if !v.is_finite() {
+            return Err(format!("Non-finite matrix entry '{p}' in --matrix3-diag."));
+        }
+        vals[i] = v;
+    }
+    let mat = Mat3::new([
+        [vals[0], vals[1], vals[2]],
+        [vals[3], vals[4], vals[5]],
+        [vals[6], vals[7], vals[8]],
+    ]);
+    let diag = mat.diagnostics();
+    let text = match format.trim().to_ascii_lowercase().as_str() {
+        "json" => serde_json::to_string_pretty(&diag)
+            .map_err(|e| format!("Failed to serialize Mat3 diagnostics JSON: {e}"))?,
+        "table" => {
+            let eig_line = match diag.symmetric_eigenvalues {
+                Some(e) => format!("Symmetric Eigenvalues: [{:.6}, {:.6}, {:.6}]", e[0], e[1], e[2]),
+                None => "Symmetric Eigenvalues: N/A (non-symmetric)".to_string(),
+            };
+            format!(
+                "3x3 Matrix Spectral & SVD Diagnostics\n\
+                 Trace: {:.6} | Det: {:.6} | Rank: {} | ||A||_F: {:.6}\n\
+                 Singular Values: [{:.6}, {:.6}, {:.6}] | kappa_2: {:.6}\n\
+                 {}\n\
+                 Definiteness: {} | Invertible: {}\n",
+                diag.trace,
+                diag.det,
+                diag.rank,
+                diag.frobenius_norm,
+                diag.singular_values[0],
+                diag.singular_values[1],
+                diag.singular_values[2],
+                diag.condition_number_2,
+                eig_line,
+                diag.definiteness,
+                diag.inverse.is_some(),
+            )
+        }
+        other => {
+            return Err(format!(
+                "Unsupported --matrix3-diag format '{other}'; expected table or json."
+            ))
+        }
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
+fn parse_two_numeric_lists(spec: &str, flag: &str) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let parts: Vec<&str> = spec.split(';').map(|s| s.trim()).collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return Err(format!(
+            "Expected two semicolon-separated comma lists '<a1,a2,...;b1,b2,...>' for {flag}."
+        ));
+    }
+    let parse_list = |raw: &str, label: &str| -> Result<Vec<f64>, String> {
+        let mut out = Vec::new();
+        for tok in raw.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            let v = tok
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid numeric value '{tok}' in {flag} {label}."))?;
+            if !v.is_finite() {
+                return Err(format!("Non-finite value '{tok}' in {flag} {label}."));
+            }
+            out.push(v);
+        }
+        Ok(out)
+    };
+    Ok((parse_list(parts[0], "first list")?, parse_list(parts[1], "second list")?))
+}
+
+fn run_mann_whitney_cli(
+    samples_spec: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let (a, b) = parse_two_numeric_lists(samples_spec, "--mann-whitney")?;
+    let summary = run_mann_whitney_u(&a, &b, 0.05)
+        .ok_or_else(|| "Failed to evaluate Mann-Whitney U (require >= 2 finite values per group).".to_string())?;
+    let text = match format.trim().to_ascii_lowercase().as_str() {
+        "json" => serde_json::to_string_pretty(&summary)
+            .map_err(|e| format!("Failed to serialize Mann-Whitney JSON: {e}"))?,
+        "csv" => summary.to_csv(),
+        "table" => format!(
+            "Mann-Whitney U Non-Parametric Test (n_A = {}, n_B = {}, alpha = {:.2})\n\
+             Rank Sums: R_A = {:.2}, R_B = {:.2} | U_A = {:.2}, U_B = {:.2}, U_min = {:.2}\n\
+             Tie Groups: {} | z = {:.4} | Two-tailed p = {:.6e} | Significant = {}\n\
+             Effect Size: Rank-biserial r = {:.4} | Cliff's delta = {:.4}\n",
+            summary.n_a,
+            summary.n_b,
+            summary.alpha,
+            summary.rank_sum_a,
+            summary.rank_sum_b,
+            summary.u_a,
+            summary.u_b,
+            summary.u_min,
+            summary.tie_groups,
+            summary.z_stat,
+            summary.p_value_two_tailed,
+            summary.significant_at_alpha,
+            summary.rank_biserial_r,
+            summary.cliff_delta,
+        ),
+        other => {
+            return Err(format!(
+                "Unsupported --mann-whitney format '{other}'; expected table, json, or csv."
+            ))
+        }
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
+fn run_spearman_cli(
+    samples_spec: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let (x, y) = parse_two_numeric_lists(samples_spec, "--spearman")?;
+    let summary = compute_spearman_rank_correlation(&x, &y)
+        .ok_or_else(|| "Failed to evaluate Spearman rank correlation (require equal-length non-constant lists with n >= 3).".to_string())?;
+    let text = match format.trim().to_ascii_lowercase().as_str() {
+        "json" => serde_json::to_string_pretty(&summary)
+            .map_err(|e| format!("Failed to serialize Spearman JSON: {e}"))?,
+        "csv" => summary.to_csv(),
+        "table" => format!(
+            "Spearman Rank Correlation Audit (n = {}, df = {})\n\
+             rho = {:.6} | t = {:.4} | Two-tailed p = {:.6e}\n\
+             Tie Groups: X = {}, Y = {}\n",
+            summary.n,
+            summary.df,
+            summary.rho,
+            summary.t_stat,
+            summary.p_value_two_tailed,
+            summary.tie_groups_x,
+            summary.tie_groups_y,
+        ),
+        other => {
+            return Err(format!(
+                "Unsupported --spearman format '{other}'; expected table, json, or csv."
+            ))
+        }
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if args.len() <= 1 {
         return Ok(CliAction::Gui);
@@ -1032,7 +1224,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut quadrature_benchmark = false;
     let mut root_benchmark = false;
     let mut matrix_diag: Option<String> = None;
+    let mut matrix3_diag: Option<String> = None;
     let mut two_sample: Option<String> = None;
+    let mut mann_whitney: Option<String> = None;
+    let mut spearman: Option<String> = None;
     let mut anova: Option<String> = None;
     let mut preset: Option<String> = None;
     let mut format: Option<String> = None;
@@ -1103,6 +1298,16 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 matrix_diag = Some(raw.to_string());
                 idx += 2;
             }
+            "--matrix3-diag" => {
+                if matrix3_diag.is_some() {
+                    return Err("Duplicate option '--matrix3-diag'.".to_string());
+                }
+                let Some(raw) = args.get(idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    return Err("Missing 9 comma-separated values after '--matrix3-diag'.".to_string());
+                };
+                matrix3_diag = Some(raw.to_string());
+                idx += 2;
+            }
             "--two-sample" => {
                 if two_sample.is_some() {
                     return Err("Duplicate option '--two-sample'.".to_string());
@@ -1111,6 +1316,26 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     return Err("Missing '<a1,a2,...;b1,b2,...>' after '--two-sample'.".to_string());
                 };
                 two_sample = Some(raw.to_string());
+                idx += 2;
+            }
+            "--mann-whitney" => {
+                if mann_whitney.is_some() {
+                    return Err("Duplicate option '--mann-whitney'.".to_string());
+                }
+                let Some(raw) = args.get(idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    return Err("Missing '<a1,a2,...;b1,b2,...>' after '--mann-whitney'.".to_string());
+                };
+                mann_whitney = Some(raw.to_string());
+                idx += 2;
+            }
+            "--spearman" => {
+                if spearman.is_some() {
+                    return Err("Duplicate option '--spearman'.".to_string());
+                }
+                let Some(raw) = args.get(idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    return Err("Missing '<x1,x2,...;y1,y2,...>' after '--spearman'.".to_string());
+                };
+                spearman = Some(raw.to_string());
                 idx += 2;
             }
             "--anova" => {
@@ -1340,8 +1565,50 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         });
     }
 
+    if let Some(matrix_csv) = matrix3_diag {
+        if preset.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--matrix3-diag' cannot be combined with preset or screenshot options."
+                    .to_string(),
+            );
+        }
+        return Ok(CliAction::Matrix3Diag {
+            matrix_csv,
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
+    if let Some(samples_spec) = mann_whitney {
+        if preset.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--mann-whitney' cannot be combined with preset or screenshot options."
+                    .to_string(),
+            );
+        }
+        return Ok(CliAction::MannWhitney {
+            samples_spec,
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
+    if let Some(samples_spec) = spearman {
+        if preset.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--spearman' cannot be combined with preset or screenshot options."
+                    .to_string(),
+            );
+        }
+        return Ok(CliAction::Spearman {
+            samples_spec,
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
     if preset.is_some() || format.is_some() || out.is_some() {
-        return Err("Options '--preset', '--format', and '--out' require '--ode-benchmark', '--pde-benchmark', '--quadrature-benchmark', '--root-benchmark', '--matrix-diag', '--two-sample', or '--anova'.".to_string());
+        return Err("Options '--preset', '--format', and '--out' require a benchmark, matrix diagnostic, or statistical test flag.".to_string());
     }
 
     match (screenshot_path, view) {
@@ -1527,6 +1794,66 @@ fn main() -> eframe::Result<()> {
                 }
                 Err(err) => {
                     eprintln!("[CalcLab ANOVA Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::Matrix3Diag {
+            matrix_csv,
+            format,
+            out,
+        } => {
+            match run_matrix3_diag_cli(&matrix_csv, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote 3x3 matrix diagnostics ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab Mat3 Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::MannWhitney {
+            samples_spec,
+            format,
+            out,
+        } => {
+            match run_mann_whitney_cli(&samples_spec, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote Mann-Whitney U test ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab Mann-Whitney Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::Spearman {
+            samples_spec,
+            format,
+            out,
+        } => {
+            match run_spearman_cli(&samples_spec, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote Spearman rank correlation ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab Spearman Error] {err}");
                     std::process::exit(1);
                 }
             }
@@ -1794,5 +2121,34 @@ mod tests {
             run_one_way_anova_cli("10,11,12;14,15,16;18,19,20", "table", None).expect("table anova");
         assert!(a_tbl.contains("One-Way ANOVA Audit"));
         assert!(run_one_way_anova_cli("10,11,12", "table", None).is_err());
+    }
+
+    #[test]
+    fn cli_matrix3_mann_whitney_and_spearman_run_table_json_and_csv() {
+        let m_json = run_matrix3_diag_cli("4,1,1,1,3,0,1,0,2", "json", None).expect("json mat3");
+        assert!(m_json.contains("\"calclab_mat3_diagnostics_v1\""));
+        let m_tbl = run_matrix3_diag_cli("4,1,1,1,3,0,1,0,2", "table", None).expect("table mat3");
+        assert!(m_tbl.contains("Symmetric Positive Definite (SPD)"));
+        assert!(run_matrix3_diag_cli("1,2,3", "table", None).is_err());
+
+        let mw_json =
+            run_mann_whitney_cli("10,11,12,13,14;1,2,3,4,5", "json", None).expect("json mw");
+        assert!(mw_json.contains("\"calclab_mann_whitney_u_v1\""));
+        let mw_csv =
+            run_mann_whitney_cli("10,11,12,13,14;1,2,3,4,5", "csv", None).expect("csv mw");
+        assert!(mw_csv.contains("rank_biserial_r,cliff_delta"));
+        let mw_tbl =
+            run_mann_whitney_cli("10,11,12,13,14;1,2,3,4,5", "table", None).expect("table mw");
+        assert!(mw_tbl.contains("Mann-Whitney U Non-Parametric Test"));
+
+        let sp_json =
+            run_spearman_cli("1,2,3,4,5;1,8,27,64,125", "json", None).expect("json spearman");
+        assert!(sp_json.contains("\"calclab_spearman_rank_v1\""));
+        let sp_csv =
+            run_spearman_cli("1,2,3,4,5;1,8,27,64,125", "csv", None).expect("csv spearman");
+        assert!(sp_csv.contains("n,rho,t_stat,df"));
+        let sp_tbl =
+            run_spearman_cli("1,2,3,4,5;1,8,27,64,125", "table", None).expect("table spearman");
+        assert!(sp_tbl.contains("Spearman Rank Correlation Audit"));
     }
 }
