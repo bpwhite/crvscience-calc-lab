@@ -63,14 +63,17 @@ pub use ode_pde::{
     PdeInitialProfile, PdeKind, PdeModeConvergenceRow, PdeSnapshot,
 };
 pub use prob_stats::{
-    binomial_pmf, chi_square_upper_tail_p, compute_bayes_binary, compute_spearman_rank_correlation,
-    erf_approx, exponential_cdf, exponential_pdf, f_upper_tail_p, fit_ols_linear,
-    goodness_of_fit_chi_square, ln_factorial, ln_gamma, normal_cdf, normal_pdf, normal_quantile,
-    poisson_pmf, regularized_gamma_p, regularized_incomplete_beta, run_mann_whitney_u,
+    benchmark_polynomial_models, binomial_pmf, chi_square_upper_tail_p, compute_bayes_binary,
+    compute_spearman_rank_correlation, erf_approx, exponential_cdf, exponential_pdf,
+    f_upper_tail_p, fit_ols_linear, fit_polynomial_regression, goodness_of_fit_chi_square,
+    ln_factorial, ln_gamma, normal_cdf, normal_pdf, normal_quantile, poisson_pmf,
+    regularized_gamma_p, regularized_incomplete_beta, run_kruskal_wallis, run_mann_whitney_u,
     run_one_way_anova, run_two_sample_inference, student_t_crit_95, student_t_critical_two_tailed,
     student_t_two_tailed_p, student_t_two_tailed_p_real, BayesDiagnosticSummary,
-    ChiSquareGoodnessOfFit, DistributionKind, MannWhitneyUSummary, OlsRegressionSummary,
-    OneWayAnovaGroupStats, OneWayAnovaSummary, SpearmanRankSummary, TwoSampleInferenceSummary,
+    ChiSquareGoodnessOfFit, DistributionKind, KruskalWallisGroupStats, KruskalWallisSummary,
+    MannWhitneyUSummary, OlsRegressionSummary, OneWayAnovaGroupStats, OneWayAnovaSummary,
+    PolynomialFitSummary, PolynomialModelSelectionReport, SpearmanRankSummary,
+    TwoSampleInferenceSummary,
 };
 pub use runs::{
     format_run_scope, score_attempt, LearningRunRecord, RunMode, ScoreDelta,

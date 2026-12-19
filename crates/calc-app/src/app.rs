@@ -26,9 +26,10 @@ use crate::ui_notation::{render_notation_studio, NotationStudioState};
 use crate::ui_practice::{render_practice, PracticeAction, PracticeState, ProblemSelectionPool};
 use crate::ui_roadmap::render_roadmap;
 use calc_core::{
-    build_curriculum, evaluate_1d_pde, solve_planar_system_euler_timed, solve_planar_system_rk4_timed,
-    AttemptRecord, CurriculumCatalog, Expr, LearningRunRecord, ModuleMastery, ModuleSpec,
-    ProfileStore, RunMode, ScienceDomain, Stage, StageScopeFilter,
+    benchmark_polynomial_models, build_curriculum, evaluate_1d_pde,
+    solve_planar_system_euler_timed, solve_planar_system_rk4_timed, AttemptRecord,
+    CurriculumCatalog, Expr, LearningRunRecord, ModuleMastery, ModuleSpec, ProfileStore, RunMode,
+    ScienceDomain, Stage, StageScopeFilter,
 };
 use chrono::Utc;
 use egui::{
@@ -82,6 +83,8 @@ pub enum PaletteAction {
     ExportQuadratureBenchmarkJson,
     ExportQuadratureBenchmarkCsv,
     ExportOlsRegressionCsv,
+    ExportPolyModelSelectionJson,
+    ExportPolyModelSelectionCsv,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +239,18 @@ pub fn build_palette_entries(catalog: &CurriculumCatalog) -> Vec<PaletteEntry> {
         "Export: OLS Regression Fit & Residuals (.csv)".to_string(),
         "Save OLS slope SE, t-stat, 95% CI, Durbin-Watson, and residuals to CSV".to_string(),
         PaletteAction::ExportOlsRegressionCsv,
+    );
+    push(
+        "Export",
+        "Export: Polynomial Regression Model Selection AICc/BIC/LOOCV (.json)".to_string(),
+        "Compare degree 1..5 polynomial fits on scatter points via AICc, BIC, and exact LOOCV RMSE".to_string(),
+        PaletteAction::ExportPolyModelSelectionJson,
+    );
+    push(
+        "Export",
+        "Export: Polynomial Regression Model Selection AICc/BIC/LOOCV (.csv)".to_string(),
+        "Save nested polynomial model selection table (R^2, AICc, BIC, LOOCV) to CSV".to_string(),
+        PaletteAction::ExportPolyModelSelectionCsv,
     );
     push(
         "Export",
@@ -678,6 +693,66 @@ impl CalcLabApp {
                     Err(e) => {
                         self.lab.export_status_msg = Some((true, e));
                     }
+                }
+            }
+            PaletteAction::ExportPolyModelSelectionJson => {
+                self.active_tab = AppTab::Lab;
+                self.lab.mode = LabMode::ProbabilityStatsLab;
+                if let Some(rep) = benchmark_polynomial_models(&self.lab.stats_points, 5) {
+                    match rep.to_json_pretty() {
+                        Ok(json) => {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_file_name("calclab_poly_model_selection.json")
+                                .add_filter("JSON Report", &["json"])
+                                .save_file()
+                            {
+                                let res = match fs::write(&p, json) {
+                                    Ok(()) => (
+                                        false,
+                                        format!("Exported Polynomial Model Selection JSON to {}", p.display()),
+                                    ),
+                                    Err(e) => (true, format!("JSON write error: {e}")),
+                                };
+                                self.lab.export_status_msg = Some(res);
+                            }
+                        }
+                        Err(e) => {
+                            self.lab.export_status_msg = Some((true, format!("JSON serialize error: {e}")));
+                        }
+                    }
+                } else {
+                    self.lab.export_status_msg = Some((
+                        true,
+                        "Need at least 3 scatter points with non-zero X variance for polynomial model selection."
+                            .to_string(),
+                    ));
+                }
+            }
+            PaletteAction::ExportPolyModelSelectionCsv => {
+                self.active_tab = AppTab::Lab;
+                self.lab.mode = LabMode::ProbabilityStatsLab;
+                if let Some(rep) = benchmark_polynomial_models(&self.lab.stats_points, 5) {
+                    let csv = rep.to_csv();
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_file_name("calclab_poly_model_selection.csv")
+                        .add_filter("CSV Data", &["csv"])
+                        .save_file()
+                    {
+                        let res = match fs::write(&p, csv) {
+                            Ok(()) => (
+                                false,
+                                format!("Exported Polynomial Model Selection CSV to {}", p.display()),
+                            ),
+                            Err(e) => (true, format!("CSV write error: {e}")),
+                        };
+                        self.lab.export_status_msg = Some(res);
+                    }
+                } else {
+                    self.lab.export_status_msg = Some((
+                        true,
+                        "Need at least 3 scatter points with non-zero X variance for polynomial model selection."
+                            .to_string(),
+                    ));
                 }
             }
         }

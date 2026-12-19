@@ -1141,6 +1141,539 @@ pub fn compute_spearman_rank_correlation(x: &[f64], y: &[f64]) -> Option<Spearma
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct KruskalWallisGroupStats {
+    pub group_index: usize,
+    pub n: usize,
+    pub mean_rank: f64,
+    pub median: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KruskalWallisSummary {
+    pub schema: String,
+    pub group_count: usize,
+    pub total_n: usize,
+    pub df: usize,
+    pub h_uncorrected: f64,
+    pub tie_correction_factor: f64,
+    pub h_adjusted: f64,
+    pub p_value: f64,
+    pub epsilon_squared: f64,
+    pub eta_squared_h: f64,
+    pub tie_groups: usize,
+    pub alpha: f64,
+    pub significant_at_alpha: bool,
+    pub groups: Vec<KruskalWallisGroupStats>,
+}
+
+impl KruskalWallisSummary {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        format!(
+            "group_count,total_n,df,h_uncorrected,tie_correction_factor,h_adjusted,p_value,epsilon_squared,eta_squared_h,tie_groups,alpha,significant_at_alpha\n\
+             {},{},{},{:.8},{:.8},{:.8},{:.8e},{:.8},{:.8},{},{:.4},{}\n",
+            self.group_count,
+            self.total_n,
+            self.df,
+            self.h_uncorrected,
+            self.tie_correction_factor,
+            self.h_adjusted,
+            self.p_value,
+            self.epsilon_squared,
+            self.eta_squared_h,
+            self.tie_groups,
+            self.alpha,
+            self.significant_at_alpha,
+        )
+    }
+}
+
+/// Non-parametric multi-group Kruskal-Wallis H test across `k >= 2` groups (`total_n > k`),
+/// with exact midrank tie correction, asymptotic Chi-Square `p`-value (`df = k - 1`),
+/// Tomczak & Tomczak (2014) rank effect sizes (`epsilon_squared`, `eta_squared_h`), and
+/// per-group mean ranks and medians.
+pub fn run_kruskal_wallis(groups: &[&[f64]], alpha: f64) -> Option<KruskalWallisSummary> {
+    if groups.len() < 2 || !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+        return None;
+    }
+    let mut cleaned: Vec<Vec<f64>> = Vec::with_capacity(groups.len());
+    let mut pooled = Vec::new();
+    for g in groups {
+        let vals: Vec<f64> = g.iter().copied().filter(|v| v.is_finite()).collect();
+        if vals.is_empty() {
+            return None;
+        }
+        pooled.extend_from_slice(&vals);
+        cleaned.push(vals);
+    }
+    let k = cleaned.len();
+    let total_n = pooled.len();
+    if total_n <= k {
+        return None;
+    }
+
+    let (ranks, tie_sum, tie_groups) = compute_midranks(&pooled);
+    let nf = total_n as f64;
+
+    let mut offset = 0usize;
+    let mut sum_r2_over_n = 0.0_f64;
+    let mut group_stats = Vec::with_capacity(k);
+    for (idx, vals) in cleaned.iter().enumerate() {
+        let n_i = vals.len();
+        let r_sum: f64 = ranks[offset..offset + n_i].iter().sum();
+        offset += n_i;
+        let mean_rank = r_sum / (n_i as f64);
+        sum_r2_over_n += (r_sum * r_sum) / (n_i as f64);
+
+        let mut sorted_vals = vals.clone();
+        sorted_vals.sort_by(|a, b| a.total_cmp(b));
+        let median = if n_i % 2 == 1 {
+            sorted_vals[n_i / 2]
+        } else {
+            0.5 * (sorted_vals[n_i / 2 - 1] + sorted_vals[n_i / 2])
+        };
+
+        group_stats.push(KruskalWallisGroupStats {
+            group_index: idx + 1,
+            n: n_i,
+            mean_rank,
+            median,
+        });
+    }
+
+    let h_uncorrected =
+        ((12.0 / (nf * (nf + 1.0))) * sum_r2_over_n - 3.0 * (nf + 1.0)).max(0.0);
+    let denom_ties = nf * nf * nf - nf;
+    let tie_correction_factor = if denom_ties > 0.0 {
+        (1.0 - tie_sum / denom_ties).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let h_adjusted = if tie_correction_factor > 1e-15 {
+        (h_uncorrected / tie_correction_factor).max(0.0)
+    } else {
+        0.0
+    };
+
+    let df = k - 1;
+    let p_value = if h_adjusted <= 1e-15 {
+        1.0
+    } else {
+        chi_square_upper_tail_p(h_adjusted, df)
+    };
+    let epsilon_squared = if total_n > 1 {
+        (h_adjusted / (nf - 1.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let eta_squared_h = ((h_adjusted - (k as f64) + 1.0) / (nf - (k as f64))).clamp(0.0, 1.0);
+
+    Some(KruskalWallisSummary {
+        schema: "calclab_kruskal_wallis_v1".to_string(),
+        group_count: k,
+        total_n,
+        df,
+        h_uncorrected,
+        tie_correction_factor,
+        h_adjusted,
+        p_value,
+        epsilon_squared,
+        eta_squared_h,
+        tie_groups,
+        alpha,
+        significant_at_alpha: p_value < alpha,
+        groups: group_stats,
+    })
+}
+
+/// Solves `A * X = B` for a square `m x m` matrix `A` and `m x rhs_cols` right-hand side `B`
+/// via Gaussian elimination with scaled partial pivoting. Returns `None` if singular.
+fn solve_linear_system_multi_rhs(
+    mut a: Vec<Vec<f64>>,
+    mut b: Vec<Vec<f64>>,
+) -> Option<Vec<Vec<f64>>> {
+    let m = a.len();
+    if m == 0 || b.len() != m {
+        return None;
+    }
+    let rhs_cols = b.first().map(|r| r.len()).unwrap_or(0);
+    if rhs_cols == 0 {
+        return None;
+    }
+
+    for col in 0..m {
+        let mut pivot_row = col;
+        let mut max_abs = a[col][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > max_abs {
+                max_abs = v;
+                pivot_row = r;
+            }
+        }
+        if !max_abs.is_finite() || max_abs < 1e-13 {
+            return None;
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+            b.swap(col, pivot_row);
+        }
+        let pivot = a[col][col];
+        for r in (col + 1)..m {
+            let factor = a[r][col] / pivot;
+            a[r][col] = 0.0;
+            for c in (col + 1)..m {
+                a[r][c] -= factor * a[col][c];
+            }
+            for k in 0..rhs_cols {
+                b[r][k] -= factor * b[col][k];
+            }
+        }
+    }
+
+    let mut x = vec![vec![0.0_f64; rhs_cols]; m];
+    for r in (0..m).rev() {
+        let diag = a[r][r];
+        if !diag.is_finite() || diag.abs() < 1e-13 {
+            return None;
+        }
+        for k in 0..rhs_cols {
+            let mut sum = b[r][k];
+            for c in (r + 1)..m {
+                sum -= a[r][c] * x[c][k];
+            }
+            let val = sum / diag;
+            if !val.is_finite() {
+                return None;
+            }
+            x[r][k] = val;
+        }
+    }
+    Some(x)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PolynomialFitSummary {
+    pub degree: usize,
+    pub n: usize,
+    pub params_k: usize,
+    /// Monomial coefficients `[c_0, c_1, ..., c_d]` such that `y_hat(x) = sum_j c_j * x^j`.
+    pub coefficients: Vec<f64>,
+    pub rss: f64,
+    pub rmse: f64,
+    pub r_squared: f64,
+    pub adj_r_squared: f64,
+    pub aic: f64,
+    pub aicc: Option<f64>,
+    pub bic: f64,
+    pub loocv_rmse: Option<f64>,
+    pub max_leverage: f64,
+}
+
+impl PolynomialFitSummary {
+    pub fn evaluate(&self, x: f64) -> f64 {
+        // Horner's method for numerical stability
+        let mut acc = 0.0_f64;
+        for &c in self.coefficients.iter().rev() {
+            acc = acc * x + c;
+        }
+        acc
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PolynomialModelSelectionReport {
+    pub schema: String,
+    pub n: usize,
+    pub max_degree_tested: usize,
+    pub best_degree_aicc: usize,
+    pub best_degree_bic: usize,
+    pub best_degree_loocv: Option<usize>,
+    pub models: Vec<PolynomialFitSummary>,
+}
+
+impl PolynomialModelSelectionReport {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "degree,n,params_k,rss,rmse,r_squared,adj_r_squared,aic,aicc,bic,loocv_rmse,max_leverage,coefficients\n",
+        );
+        for m in &self.models {
+            let aicc_s = m
+                .aicc
+                .map(|v| format!("{v:.6}"))
+                .unwrap_or_else(|| "NA".to_string());
+            let loo_s = m
+                .loocv_rmse
+                .map(|v| format!("{v:.8}"))
+                .unwrap_or_else(|| "NA".to_string());
+            let coeff_s = m
+                .coefficients
+                .iter()
+                .map(|c| format!("{c:.6}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            out.push_str(&format!(
+                "{},{},{},{:.8e},{:.8},{:.8},{:.8},{:.6},{},{:.6},{},{:.6},\"{}\"\n",
+                m.degree,
+                m.n,
+                m.params_k,
+                m.rss,
+                m.rmse,
+                m.r_squared,
+                m.adj_r_squared,
+                m.aic,
+                aicc_s,
+                m.bic,
+                loo_s,
+                m.max_leverage,
+                coeff_s,
+            ));
+        }
+        out
+    }
+}
+
+/// Fits a degree-`d` (`1 <= d <= 5`) ordinary least-squares polynomial to `(x, y)` points using a
+/// centered-and-scaled design basis `z = (x - mean_x) / sd_x`, recovers exact monomial coefficients
+/// `[c_0, ..., c_d]` via binomial expansion, and computes `R^2`, adjusted `R^2`, `AIC`, Hurvich-Tsai
+/// `AICc`, `BIC`, and exact leverage-based leave-one-out cross-validation `LOOCV RMSE` (PRESS).
+pub fn fit_polynomial_regression(
+    points: &[[f64; 2]],
+    degree: usize,
+) -> Option<PolynomialFitSummary> {
+    if degree == 0 || degree > 5 {
+        return None;
+    }
+    let clean: Vec<[f64; 2]> = points
+        .iter()
+        .copied()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .collect();
+    let n = clean.len();
+    let m = degree + 1;
+    if n <= m {
+        return None;
+    }
+
+    let nf = n as f64;
+    let mean_x = clean.iter().map(|p| p[0]).sum::<f64>() / nf;
+    let mean_y = clean.iter().map(|p| p[1]).sum::<f64>() / nf;
+    let var_x = clean.iter().map(|p| (p[0] - mean_x).powi(2)).sum::<f64>() / nf;
+    if var_x <= 1e-24 {
+        return None;
+    }
+    let scale_x = var_x.sqrt();
+
+    let mut design: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for p in &clean {
+        let z = (p[0] - mean_x) / scale_x;
+        let mut row = Vec::with_capacity(m);
+        let mut zp = 1.0_f64;
+        for _ in 0..m {
+            row.push(zp);
+            zp *= z;
+        }
+        design.push(row);
+    }
+
+    let mut xtx = vec![vec![0.0_f64; m]; m];
+    // Augmented RHS: col 0 is X^T y, cols 1..=m are the m x m identity for exact (X^T X)^{-1}
+    let mut rhs = vec![vec![0.0_f64; m + 1]; m];
+    for i in 0..m {
+        rhs[i][i + 1] = 1.0;
+    }
+    for (row, p) in design.iter().zip(clean.iter()) {
+        let y = p[1];
+        for i in 0..m {
+            rhs[i][0] += row[i] * y;
+            for j in 0..m {
+                xtx[i][j] += row[i] * row[j];
+            }
+        }
+    }
+
+    let sol = solve_linear_system_multi_rhs(xtx, rhs)?;
+    let beta_scaled: Vec<f64> = (0..m).map(|i| sol[i][0]).collect();
+
+    // Recover unscaled monomial coefficients c_k from sum_j beta_j * ((x - mean_x)/scale_x)^j
+    let mut binom = vec![vec![0.0_f64; m]; m];
+    for j in 0..m {
+        binom[j][0] = 1.0;
+        for k in 1..=j {
+            binom[j][k] = binom[j - 1][k - 1] + binom[j - 1][k];
+        }
+    }
+    let mut coefficients = vec![0.0_f64; m];
+    for (j, &bj) in beta_scaled.iter().enumerate() {
+        let inv_scale = scale_x.powi(-(j as i32));
+        for (k, c_k) in coefficients.iter_mut().enumerate().take(j + 1) {
+            let shift_pow = (-mean_x).powi((j - k) as i32);
+            *c_k += bj * inv_scale * binom[j][k] * shift_pow;
+        }
+    }
+
+    let mut rss = 0.0_f64;
+    let mut tss = 0.0_f64;
+    let mut press = 0.0_f64;
+    let mut press_valid = true;
+    let mut max_leverage = 0.0_f64;
+
+    for (row, p) in design.iter().zip(clean.iter()) {
+        let mut y_hat = 0.0_f64;
+        for (j, &bj) in beta_scaled.iter().enumerate() {
+            y_hat += bj * row[j];
+        }
+        let resid = p[1] - y_hat;
+        rss += resid * resid;
+        let dy = p[1] - mean_y;
+        tss += dy * dy;
+
+        // Hat-matrix diagonal h_ii = row^T * (X^T X)^{-1} * row
+        let mut h_ii = 0.0_f64;
+        for i in 0..m {
+            let mut tmp = 0.0_f64;
+            for j in 0..m {
+                tmp += sol[i][j + 1] * row[j];
+            }
+            h_ii += row[i] * tmp;
+        }
+        h_ii = h_ii.clamp(0.0, 1.0);
+        if h_ii > max_leverage {
+            max_leverage = h_ii;
+        }
+        if 1.0 - h_ii > 1e-9 {
+            let loo_err = resid / (1.0 - h_ii);
+            press += loo_err * loo_err;
+        } else {
+            press_valid = false;
+        }
+    }
+
+    let rmse = (rss / nf).sqrt();
+    let r_squared = if tss > 1e-24 {
+        (1.0 - rss / tss).clamp(0.0, 1.0)
+    } else if rss <= 1e-24 {
+        1.0
+    } else {
+        0.0
+    };
+    let df_resid = (n - m) as f64;
+    let adj_r_squared = if tss > 1e-24 && df_resid > 0.0 {
+        1.0 - (1.0 - r_squared) * ((nf - 1.0) / df_resid)
+    } else {
+        r_squared
+    };
+
+    // Gaussian log-likelihood parameter count p = (degree + 1) coefficients + 1 variance parameter
+    let params_k = m + 1;
+    let pf = params_k as f64;
+    let mse_floor = (rss / nf).max(1e-30);
+    let aic = nf * mse_floor.ln() + 2.0 * pf;
+    let aicc = if n > params_k + 1 {
+        Some(aic + (2.0 * pf * (pf + 1.0)) / (nf - pf - 1.0))
+    } else {
+        None
+    };
+    let bic = nf * mse_floor.ln() + pf * nf.ln();
+    let loocv_rmse = if press_valid {
+        Some((press / nf).sqrt())
+    } else {
+        None
+    };
+
+    Some(PolynomialFitSummary {
+        degree,
+        n,
+        params_k,
+        coefficients,
+        rss,
+        rmse,
+        r_squared,
+        adj_r_squared,
+        aic,
+        aicc,
+        bic,
+        loocv_rmse,
+        max_leverage,
+    })
+}
+
+/// Evaluates nested OLS polynomial models from degree `1` up to `min(max_degree, 5, n - 2)` and
+/// selects optimal model complexity via Hurvich-Tsai `AICc` (falling back to `AIC`), `BIC`, and
+/// exact leverage-based leave-one-out cross-validation (`LOOCV RMSE`).
+pub fn benchmark_polynomial_models(
+    points: &[[f64; 2]],
+    max_degree: usize,
+) -> Option<PolynomialModelSelectionReport> {
+    let clean: Vec<[f64; 2]> = points
+        .iter()
+        .copied()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .collect();
+    let n = clean.len();
+    if n < 3 {
+        return None;
+    }
+    let cap = max_degree.clamp(1, 5).min(n - 2);
+    let mut models = Vec::with_capacity(cap);
+    for deg in 1..=cap {
+        if let Some(fit) = fit_polynomial_regression(&clean, deg) {
+            models.push(fit);
+        }
+    }
+    if models.is_empty() {
+        return None;
+    }
+
+    let has_any_aicc = models.iter().any(|m| m.aicc.is_some());
+    let best_degree_aicc = if has_any_aicc {
+        models
+            .iter()
+            .filter_map(|m| m.aicc.map(|v| (m.degree, v)))
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(deg, _)| deg)
+            .unwrap_or(1)
+    } else {
+        models
+            .iter()
+            .min_by(|a, b| a.aic.total_cmp(&b.aic).then_with(|| a.degree.cmp(&b.degree)))
+            .map(|m| m.degree)
+            .unwrap_or(1)
+    };
+
+    let best_degree_bic = models
+        .iter()
+        .min_by(|a, b| a.bic.total_cmp(&b.bic).then_with(|| a.degree.cmp(&b.degree)))
+        .map(|m| m.degree)
+        .unwrap_or(1);
+
+    let best_degree_loocv = models
+        .iter()
+        .filter_map(|m| m.loocv_rmse.map(|v| (m.degree, v)))
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|(deg, _)| deg);
+
+    let max_degree_tested = models.last().map(|m| m.degree).unwrap_or(1);
+
+    Some(PolynomialModelSelectionReport {
+        schema: "calclab_poly_model_selection_v1".to_string(),
+        n,
+        max_degree_tested,
+        best_degree_aicc,
+        best_degree_bic,
+        best_degree_loocv,
+        models,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1367,5 +1900,102 @@ mod tests {
         let yr = [216.0, 125.0, 64.0, 27.0, 8.0, 1.0];
         let spr = compute_spearman_rank_correlation(&xs, &yr).expect("reversed Spearman");
         assert!((spr.rho + 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn kruskal_wallis_handles_separation_ties_and_guards() {
+        let g1 = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let g2 = [10.0, 11.0, 12.0, 13.0, 14.0];
+        let g3 = [20.0, 21.0, 22.0, 23.0, 24.0];
+        let kw = run_kruskal_wallis(&[&g1, &g2, &g3], 0.05).expect("valid 3-group Kruskal-Wallis");
+        assert_eq!(kw.group_count, 3);
+        assert_eq!(kw.total_n, 15);
+        assert_eq!(kw.df, 2);
+        assert!((kw.tie_correction_factor - 1.0).abs() < 1e-12);
+        assert!(kw.h_adjusted > 12.0);
+        assert!(kw.p_value < 0.005);
+        assert!(kw.significant_at_alpha);
+        assert!(kw.epsilon_squared > 0.85 && kw.epsilon_squared <= 1.0);
+        assert!(kw.eta_squared_h > 0.80 && kw.eta_squared_h <= 1.0);
+        assert!((kw.groups[0].median - 3.0).abs() < 1e-12);
+        assert!(kw.to_csv().contains("h_adjusted,p_value,epsilon_squared"));
+
+        // Identical tied groups -> H = 0, p = 1.0
+        let tied = run_kruskal_wallis(&[&[5.0, 5.0, 5.0], &[5.0, 5.0, 5.0]], 0.05)
+            .expect("all-tied Kruskal-Wallis");
+        assert_eq!(tied.h_adjusted, 0.0);
+        assert!((tied.p_value - 1.0).abs() < 1e-12);
+
+        // Guards
+        assert!(run_kruskal_wallis(&[&g1], 0.05).is_none());
+        assert!(run_kruskal_wallis(&[&[1.0], &[2.0]], 0.05).is_none());
+    }
+
+    #[test]
+    fn polynomial_regression_and_model_selection_recover_true_degree_and_exact_loocv() {
+        // Exact quadratic: y = 2.0 - 1.5*x + 0.75*x^2
+        let exact_pts: Vec<[f64; 2]> = (-4..=4)
+            .map(|k| {
+                let x = k as f64;
+                [x, 2.0 - 1.5 * x + 0.75 * x * x]
+            })
+            .collect();
+        let fit2 = fit_polynomial_regression(&exact_pts, 2).expect("exact quadratic fit");
+        assert_eq!(fit2.coefficients.len(), 3);
+        assert!((fit2.coefficients[0] - 2.0).abs() < 1e-10);
+        assert!((fit2.coefficients[1] + 1.5).abs() < 1e-10);
+        assert!((fit2.coefficients[2] - 0.75).abs() < 1e-10);
+        assert!(fit2.rmse < 1e-10);
+        assert!((fit2.r_squared - 1.0).abs() < 1e-12);
+        assert!((fit2.evaluate(3.0) - (2.0 - 4.5 + 6.75)).abs() < 1e-10);
+
+        // Noisy quadratic: y = 1.0 + 0.5*x + 1.2*x^2 + small alternating perturbation
+        let noise = [0.06, -0.05, 0.04, -0.07, 0.05, -0.04, 0.06, -0.05, 0.03, -0.06, 0.05, -0.02];
+        let noisy_pts: Vec<[f64; 2]> = noise
+            .iter()
+            .enumerate()
+            .map(|(i, &eps)| {
+                let x = -3.0 + 0.55 * (i as f64);
+                [x, 1.0 + 0.5 * x + 1.2 * x * x + eps]
+            })
+            .collect();
+        let sel = benchmark_polynomial_models(&noisy_pts, 5).expect("poly model selection");
+        assert_eq!(sel.max_degree_tested, 5);
+        assert_eq!(sel.best_degree_aicc, 2, "AICc should prefer true quadratic");
+        assert_eq!(sel.best_degree_bic, 2, "BIC should prefer true quadratic");
+        assert_eq!(sel.best_degree_loocv, Some(2), "LOOCV should prefer true quadratic");
+        assert!(sel.to_csv().contains("degree,n,params_k,rss,rmse"));
+
+        // Verify hat-matrix PRESS LOOCV matches brute-force leave-one-out for degree 2
+        let mut brute_sse = 0.0_f64;
+        for skip in 0..noisy_pts.len() {
+            let sub: Vec<[f64; 2]> = noisy_pts
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| idx != skip)
+                .map(|(_, &pt)| pt)
+                .collect();
+            let sub_fit = fit_polynomial_regression(&sub, 2).expect("LOO sub-fit");
+            let err = noisy_pts[skip][1] - sub_fit.evaluate(noisy_pts[skip][0]);
+            brute_sse += err * err;
+        }
+        let brute_loocv = (brute_sse / noisy_pts.len() as f64).sqrt();
+        let hat_loocv = sel.models[1].loocv_rmse.expect("hat LOOCV");
+        assert!(
+            (hat_loocv - brute_loocv).abs() < 1e-10,
+            "hat LOOCV {hat_loocv} vs brute-force {brute_loocv}"
+        );
+
+        // Small-sample guard (n=7): deg 4 & 5 have aicc=None, so AICc must pick deg 2, never deg 4/5
+        let small_quad: Vec<[f64; 2]> = (-3..=3)
+            .map(|k| {
+                let x = k as f64;
+                [x, 5.0 + 4.0 * x + 2.0 * x * x]
+            })
+            .collect();
+        let small_sel = benchmark_polynomial_models(&small_quad, 5).expect("n=7 poly selection");
+        assert_eq!(small_sel.best_degree_aicc, 2);
+        assert_eq!(small_sel.best_degree_bic, 2);
+        assert_eq!(small_sel.best_degree_loocv, Some(2));
     }
 }

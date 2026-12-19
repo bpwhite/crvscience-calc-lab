@@ -29,12 +29,14 @@ mod ui_roadmap;
 
 use app::{AppTab, CalcLabApp, NavCommand};
 use calc_core::{
-    benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, benchmark_quadrature_convergence,
-    benchmark_root_finding, build_curriculum, build_notation_lexicon, check_scalar_equivalence,
-    compute_bayes_binary, compute_spearman_rank_correlation, evaluate_1d_pde, fit_ols_linear,
-    generate_notation_flash_question, normal_cdf, run_mann_whitney_u, run_one_way_anova,
-    run_two_sample_inference, score_attempt, solve_planar_system_rk4, Expr, LearningRunRecord,
-    Mat2, Mat3, PdeInitialProfile, PdeKind, ProblemGenerator, ProfileStore, RunMode, ScienceDomain,
+    benchmark_1d_pde_modes, benchmark_ode_integrator_convergence, benchmark_polynomial_models,
+    benchmark_quadrature_convergence, benchmark_root_finding, build_curriculum,
+    build_notation_lexicon, check_scalar_equivalence, compute_bayes_binary,
+    compute_spearman_rank_correlation, evaluate_1d_pde, fit_ols_linear,
+    generate_notation_flash_question, normal_cdf, run_kruskal_wallis, run_mann_whitney_u,
+    run_one_way_anova, run_two_sample_inference, score_attempt, solve_planar_system_rk4, Expr,
+    LearningRunRecord, Mat2, Mat3, PdeInitialProfile, PdeKind, ProblemGenerator, ProfileStore,
+    RunMode, ScienceDomain,
 };
 use chrono::Utc;
 
@@ -312,6 +314,8 @@ fn cli_usage_text() -> String {
                --mann-whitney <A;B>           Run non-parametric Mann-Whitney U test with tie correction & Cliff's delta\n\
                --spearman <X;Y>               Compute tie-adjusted Spearman rank correlation rho & exact Student-t p-value\n\
                --anova <G1;G2;...>            Run exact One-Way ANOVA (Fisher F, exact p-value, eta^2, omega^2) across k >= 2 groups\n\
+               --kruskal-wallis <G1;G2;...>   Run non-parametric Kruskal-Wallis H test (tie-adjusted H, Chi^2 p, epsilon^2, eta^2_H)\n\
+               --poly-fit <X;Y>               Fit nested OLS polynomials (deg 1..5) and compare AICc, BIC & exact hat-matrix LOOCV RMSE\n\
                --preset <NAME>                Preset for --ode-benchmark (harmonic, damped, lotka, vanderpol), --pde-benchmark (heat, wave, advection), --quadrature-benchmark (sin, gaussian, poly, runge), or --root-benchmark (cos, cubic, exp, kepler)\n\
                --format <table|json|csv>      Output format for benchmarks, matrix diagnostics & statistical tests (default: table)\n\
                --out <PATH>                   Optional file path to write benchmark or matrix output\n\
@@ -574,6 +578,16 @@ enum CliAction {
     },
     OneWayAnova {
         groups_spec: String,
+        format: String,
+        out: Option<String>,
+    },
+    KruskalWallis {
+        groups_spec: String,
+        format: String,
+        out: Option<String>,
+    },
+    PolyFit {
+        samples_spec: String,
         format: String,
         out: Option<String>,
     },
@@ -1211,6 +1225,155 @@ fn run_spearman_cli(
     Ok(text)
 }
 
+fn run_kruskal_wallis_cli(
+    groups_spec: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let raw_groups: Vec<&str> = groups_spec
+        .split(';')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_groups.len() < 2 {
+        return Err(
+            "Expected at least two semicolon-separated groups '<g1a,g1b,...;g2a,g2b,...>' for --kruskal-wallis."
+                .to_string(),
+        );
+    }
+    let mut parsed_groups: Vec<Vec<f64>> = Vec::with_capacity(raw_groups.len());
+    for (g_idx, raw) in raw_groups.iter().enumerate() {
+        let mut vals = Vec::new();
+        for tok in raw.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            let v = tok.parse::<f64>().map_err(|_| {
+                format!(
+                    "Invalid numeric value '{tok}' in --kruskal-wallis group {}",
+                    g_idx + 1
+                )
+            })?;
+            if !v.is_finite() {
+                return Err(format!(
+                    "Non-finite value '{tok}' in --kruskal-wallis group {}.",
+                    g_idx + 1
+                ));
+            }
+            vals.push(v);
+        }
+        if vals.is_empty() {
+            return Err(format!("Group {} in --kruskal-wallis is empty.", g_idx + 1));
+        }
+        parsed_groups.push(vals);
+    }
+    let slices: Vec<&[f64]> = parsed_groups.iter().map(|v| v.as_slice()).collect();
+    let summary = run_kruskal_wallis(&slices, 0.05).ok_or_else(|| {
+        "Failed to evaluate Kruskal-Wallis H (require k >= 2 groups and total N > k).".to_string()
+    })?;
+    let text = match format.trim().to_ascii_lowercase().as_str() {
+        "json" => summary
+            .to_json_pretty()
+            .map_err(|e| format!("Failed to serialize Kruskal-Wallis JSON: {e}"))?,
+        "csv" => summary.to_csv(),
+        "table" => format!(
+            "Kruskal-Wallis Non-Parametric H Test (k = {}, N = {}, df = {}, alpha = {:.2})\n\
+             H (uncorrected) = {:.6} | Tie Correction C = {:.6} | H (adjusted) = {:.6}\n\
+             Asymptotic Chi^2 p = {:.6e} | Significant = {} | Tie Groups = {}\n\
+             Effect Sizes: epsilon^2 = {:.4} | eta^2_H = {:.4}\n",
+            summary.group_count,
+            summary.total_n,
+            summary.df,
+            summary.alpha,
+            summary.h_uncorrected,
+            summary.tie_correction_factor,
+            summary.h_adjusted,
+            summary.p_value,
+            summary.significant_at_alpha,
+            summary.tie_groups,
+            summary.epsilon_squared,
+            summary.eta_squared_h,
+        ),
+        other => {
+            return Err(format!(
+                "Unsupported --kruskal-wallis format '{other}'; expected table, json, or csv."
+            ))
+        }
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
+fn run_poly_fit_cli(
+    samples_spec: &str,
+    format: &str,
+    out: Option<&str>,
+) -> Result<String, String> {
+    let (x, y) = parse_two_numeric_lists(samples_spec, "--poly-fit")?;
+    if x.len() != y.len() || x.len() < 3 {
+        return Err(
+            "Expected equal-length X and Y lists with at least 3 finite points for --poly-fit."
+                .to_string(),
+        );
+    }
+    let pts: Vec<[f64; 2]> = x.into_iter().zip(y).map(|(xi, yi)| [xi, yi]).collect();
+    let report = benchmark_polynomial_models(&pts, 5).ok_or_else(|| {
+        "Failed to fit polynomial models (check X variance and sample size n >= 3).".to_string()
+    })?;
+    let text = match format.trim().to_ascii_lowercase().as_str() {
+        "json" => report
+            .to_json_pretty()
+            .map_err(|e| format!("Failed to serialize polynomial model JSON: {e}"))?,
+        "csv" => report.to_csv(),
+        "table" => {
+            let best_loo = report
+                .best_degree_loocv
+                .map(|d| format!("deg {d}"))
+                .unwrap_or_else(|| "NA".to_string());
+            let mut buf = format!(
+                "Polynomial Least-Squares Model Selection (n = {}, max degree = {})\n\
+                 Best Degree -> AICc: deg {} | BIC: deg {} | Exact LOOCV: {}\n\
+                 {:>3} {:>12} {:>10} {:>10} {:>10} {:>10} {:>12}\n",
+                report.n,
+                report.max_degree_tested,
+                report.best_degree_aicc,
+                report.best_degree_bic,
+                best_loo,
+                "Deg",
+                "RMSE",
+                "R^2",
+                "AdjR^2",
+                "AICc",
+                "BIC",
+                "LOOCV_RMSE"
+            );
+            for m in &report.models {
+                let aicc_s = m
+                    .aicc
+                    .map(|v| format!("{v:.3}"))
+                    .unwrap_or_else(|| "NA".to_string());
+                let loo_s = m
+                    .loocv_rmse
+                    .map(|v| format!("{v:.6}"))
+                    .unwrap_or_else(|| "NA".to_string());
+                buf.push_str(&format!(
+                    "{:>3} {:>12.6} {:>10.6} {:>10.6} {:>10} {:>10.3} {:>12}\n",
+                    m.degree, m.rmse, m.r_squared, m.adj_r_squared, aicc_s, m.bic, loo_s
+                ));
+            }
+            buf
+        }
+        other => {
+            return Err(format!(
+                "Unsupported --poly-fit format '{other}'; expected table, json, or csv."
+            ))
+        }
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &text).map_err(|e| format!("Failed writing {path}: {e}"))?;
+    }
+    Ok(text)
+}
+
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if args.len() <= 1 {
         return Ok(CliAction::Gui);
@@ -1229,6 +1392,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     let mut mann_whitney: Option<String> = None;
     let mut spearman: Option<String> = None;
     let mut anova: Option<String> = None;
+    let mut kruskal_wallis: Option<String> = None;
+    let mut poly_fit: Option<String> = None;
     let mut preset: Option<String> = None;
     let mut format: Option<String> = None;
     let mut out: Option<String> = None;
@@ -1346,6 +1511,28 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     return Err("Missing '<g1a,g1b,...;g2a,g2b,...>' after '--anova'.".to_string());
                 };
                 anova = Some(raw.to_string());
+                idx += 2;
+            }
+            "--kruskal-wallis" => {
+                if kruskal_wallis.is_some() {
+                    return Err("Duplicate option '--kruskal-wallis'.".to_string());
+                }
+                let Some(raw) = args.get(idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    return Err(
+                        "Missing '<g1a,g1b,...;g2a,g2b,...>' after '--kruskal-wallis'.".to_string(),
+                    );
+                };
+                kruskal_wallis = Some(raw.to_string());
+                idx += 2;
+            }
+            "--poly-fit" => {
+                if poly_fit.is_some() {
+                    return Err("Duplicate option '--poly-fit'.".to_string());
+                }
+                let Some(raw) = args.get(idx + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    return Err("Missing '<x1,x2,...;y1,y2,...>' after '--poly-fit'.".to_string());
+                };
+                poly_fit = Some(raw.to_string());
                 idx += 2;
             }
             "--preset" => {
@@ -1607,6 +1794,34 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         });
     }
 
+    if let Some(groups_spec) = kruskal_wallis {
+        if preset.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--kruskal-wallis' cannot be combined with preset or screenshot options."
+                    .to_string(),
+            );
+        }
+        return Ok(CliAction::KruskalWallis {
+            groups_spec,
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
+    if let Some(samples_spec) = poly_fit {
+        if preset.is_some() || screenshot_path.is_some() || view.is_some() {
+            return Err(
+                "Option '--poly-fit' cannot be combined with preset or screenshot options."
+                    .to_string(),
+            );
+        }
+        return Ok(CliAction::PolyFit {
+            samples_spec,
+            format: format.unwrap_or_else(|| "table".to_string()),
+            out,
+        });
+    }
+
     if preset.is_some() || format.is_some() || out.is_some() {
         return Err("Options '--preset', '--format', and '--out' require a benchmark, matrix diagnostic, or statistical test flag.".to_string());
     }
@@ -1854,6 +2069,46 @@ fn main() -> eframe::Result<()> {
                 }
                 Err(err) => {
                     eprintln!("[CalcLab Spearman Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::KruskalWallis {
+            groups_spec,
+            format,
+            out,
+        } => {
+            match run_kruskal_wallis_cli(&groups_spec, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote Kruskal-Wallis H audit ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab Kruskal-Wallis Error] {err}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        CliAction::PolyFit {
+            samples_spec,
+            format,
+            out,
+        } => {
+            match run_poly_fit_cli(&samples_spec, &format, out.as_deref()) {
+                Ok(text) => {
+                    if let Some(p) = out {
+                        println!("Wrote polynomial model selection ({format}) to {p}");
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[CalcLab PolyFit Error] {err}");
                     std::process::exit(1);
                 }
             }
@@ -2150,5 +2405,42 @@ mod tests {
         let sp_tbl =
             run_spearman_cli("1,2,3,4,5;1,8,27,64,125", "table", None).expect("table spearman");
         assert!(sp_tbl.contains("Spearman Rank Correlation Audit"));
+    }
+
+    #[test]
+    fn cli_kruskal_wallis_and_poly_fit_run_table_json_and_csv() {
+        let kw_json = run_kruskal_wallis_cli("1,2,3,4;10,11,12,13;20,21,22,23", "json", None)
+            .expect("json kruskal-wallis");
+        assert!(kw_json.contains("\"calclab_kruskal_wallis_v1\""));
+        let kw_csv = run_kruskal_wallis_cli("1,2,3,4;10,11,12,13;20,21,22,23", "csv", None)
+            .expect("csv kruskal-wallis");
+        assert!(kw_csv.contains("h_adjusted,p_value,epsilon_squared"));
+        let kw_tbl = run_kruskal_wallis_cli("1,2,3,4;10,11,12,13;20,21,22,23", "table", None)
+            .expect("table kruskal-wallis");
+        assert!(kw_tbl.contains("Kruskal-Wallis Non-Parametric H Test"));
+        assert!(run_kruskal_wallis_cli("1,2,3", "table", None).is_err());
+
+        let pf_json = run_poly_fit_cli(
+            "-3,-2,-1,0,1,2,3;11,5,3,5,11,21,35",
+            "json",
+            None,
+        )
+        .expect("json poly-fit");
+        assert!(pf_json.contains("\"calclab_poly_model_selection_v1\""));
+        let pf_csv = run_poly_fit_cli(
+            "-3,-2,-1,0,1,2,3;11,5,3,5,11,21,35",
+            "csv",
+            None,
+        )
+        .expect("csv poly-fit");
+        assert!(pf_csv.contains("degree,n,params_k,rss,rmse"));
+        let pf_tbl = run_poly_fit_cli(
+            "-3,-2,-1,0,1,2,3;11,5,3,5,11,21,35",
+            "table",
+            None,
+        )
+        .expect("table poly-fit");
+        assert!(pf_tbl.contains("Polynomial Least-Squares Model Selection"));
+        assert!(run_poly_fit_cli("1,2;3,4", "table", None).is_err());
     }
 }
